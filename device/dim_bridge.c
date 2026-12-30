@@ -1,54 +1,49 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later
- * DIM Link — Live IHU Telemetry, Media Focus & SHCORE USB Dumper
+/* SPDX-License-Identifier: MIT
+ * DIM Link v0.2.3 — Zero-Dongle Internal IHU 3.2 Performance & Hybrid Telemetry Engine
  *
- * Replaces the blocked 198.18.32.1:13400 VCM DoIP poller with 100% live internal
- * IHU 3.2 CAN/Sub-CPU data sources + optional UDP :55555 external bridge:
- *   1. SHCORE 0xE80AF380 (66 Hz): Engine RPM, Crank Torque Nm, Shaft Speed, Drive/Park.
- *   2. QtVictoriaIF.dll (QVICIFCarStat + QVICIFCarSignal): Speed km/h, Compass Heading,
- *      Distance-to-Empty Range, Instant/Avg Fuel, Avg Speed, Climate, Doors & Tyres.
- *   3. Toggleable Entertainment Audio Focus (QVICIFResourceStat + silent 48 kHz PCM on
- *      GetWaveDeviceId(4)) so QtArbiter activates DIM Link's 12.3" DIM submenu & SoundArea.
- *   4. 1-Tap SHCORE 4 KB Page + CarSignal Snapshot Dumper -> \UH*\dim-link\shcore_af000_N.bin
- *      + dim_probe.txt + view.log copy for diffing idle vs. driving Sub-CPU mailboxes!
+ * 100% self-contained on the Volvo SPA IHU 3.2 (zero OBD dongle, zero VCM DoIP sockets):
+ *   1. SHCORE 0xE80AF380 (66 Hz): Engine RPM, Crank Torque Nm, Real-Time Mechanical
+ *      Horsepower & kW (`Torque * RPM / 7023` & `/ 9549`), Shaft Speed, and 6-state
+ *      T8 Twin-Engine Propulsion Mode (`Pure EV`, `Twin/ICE`, `Regen`, `EV Ready`, `Idle`, `Park`).
+ *   2. QtVictoriaIF.dll (`QVICIFCarStat` + `QVICIFCarSignal` + `QVICIFLocation`):
+ *      Live Speed km/h, Top Speed, Auto-Armed 0-100 km/h (0-60 mph) Stopwatch,
+ *      2-Axis Longitudinal + Centripetal Cornering G-Meter, Precision GNSS Trip Distance,
+ *      Compass Heading, Range DTE, Avg Speed, Fuel, Doors, Tyres, Climate & PowerMode.
+ *   3. AppSettingLib.dll (`APS_SharedMemoryCarConfigGetter` + `APS_UserDataSetting`):
+ *      Read-only shared-memory access to Fuel Tank Capacity (L), Polestar Level,
+ *      Driver Temp Setpoint, APS Fuel Consumption mirrors, and Tyre Pressures.
+ *   4. Toggleable Entertainment Audio Focus + 4 KB SHCORE & APS USB Snapshot Dumper.
  */
 #include <ihu/ihu.h>
 #include "dim_bridge.h"
 #include "dim_plane.h"
-#include "vcm_exp.h"
 
 DimLinkState g_dl = {
-    .page            = 0,
-    .demo_mode       = 0,
-    .media_focus     = 1,
-    .dim_hud_overlay = 0,
-    .doip_poll_en    = 1,
-    .rpm             = DL_UNSET,
-    .torque_nm       = DL_UNSET,
-    .peak_torque_nm  = 0,
-    .shaft_raw       = DL_UNSET,
-    .in_drive        = 0,
-    .speed_kmh       = DL_UNSET,
-    .heading_deg10   = DL_UNSET,
-    .accel_mg        = 0,
-    .range_km        = DL_UNSET,
-    .range_unit      = 0,
-    .fuel_now_raw    = DL_UNSET,
-    .fuel_avg_raw    = DL_UNSET,
-    .speed_avg_kmh   = DL_UNSET,
-    .climate_raw     = DL_UNSET,
-    .day_night       = 1,
-    .coolant_c       = DL_UNSET,
-    .oil_temp_c      = DL_UNSET,
-    .oil_press_kpa   = DL_UNSET,
-    .boost_bar_x100  = DL_UNSET,
-    .batt_12v_mv     = DL_UNSET,
-    .hv_soc_x10      = DL_UNSET,
-    .hv_volt_v       = DL_UNSET,
-    .hv_curr_x10     = DL_UNSET,
-    .gear            = DL_UNSET,
-    .atf_temp_c      = DL_UNSET,
-    .dim_odo_km      = DL_UNSET,
-    .dim_last_item   = -1
+    .page              = 0,
+    .demo_mode         = 0,
+    .media_focus       = 1,
+    .dim_hud_overlay   = 0,
+    .rpm               = DL_UNSET,
+    .torque_nm         = DL_UNSET,
+    .power_hp          = DL_UNSET,
+    .power_kw_x10      = DL_UNSET,
+    .shaft_raw         = DL_UNSET,
+    .t8_mode           = DL_T8_PARK,
+    .speed_kmh         = DL_UNSET,
+    .heading_deg10     = DL_UNSET,
+    .z100_state        = DL_Z100_WAIT,
+    .range_km          = DL_UNSET,
+    .fuel_now_raw      = DL_UNSET,
+    .fuel_avg_raw      = DL_UNSET,
+    .speed_avg_kmh     = DL_UNSET,
+    .tank_liters       = DL_UNSET,
+    .polestar_lv       = DL_UNSET,
+    .power_mode        = DL_UNSET,
+    .climate_raw       = DL_UNSET,
+    .driver_temp_raw   = DL_UNSET,
+    .aps_tyre_kpa      = DL_UNSET,
+    .day_night         = 1,
+    .dim_last_item     = -1
 };
 
 static wchar_t       g_base[290];
@@ -56,13 +51,28 @@ static HANDLE        g_worker = 0;
 static HANDLE        g_media_thread = 0;
 static volatile long g_quit = 0;
 static volatile long g_probe_req = 0;
-static volatile long g_vcm_exp_req = 0;
 static volatile long g_media_reask = 1;
 static int           g_bmp_flip = 0;
 
 /* =========================================================================
- * Freestanding ASCII formatting helpers (zero CRT imports)
+ * Freestanding integer math & ASCII formatting helpers (zero CRT / float)
  * ========================================================================= */
+static unsigned long isqrt64(unsigned long long x) {
+    if (x == 0) return 0;
+    unsigned long long op = x, res = 0, one = 1ULL << 62;
+    while (one > op) one >>= 2;
+    while (one != 0) {
+        if (op >= res + one) {
+            op  -= res + one;
+            res  = (res >> 1) + one;
+        } else {
+            res >>= 1;
+        }
+        one >>= 2;
+    }
+    return (unsigned long)res;
+}
+
 static int buf_puts(char *dst, int cap, int pos, const char *s) {
     while (*s && pos + 1 < cap) dst[pos++] = *s++;
     dst[pos] = 0;
@@ -119,22 +129,47 @@ static int find_usb_out_dir(wchar_t *out_dir) {
     return 0;
 }
 
-static void copy_file_simple(const wchar_t *src, const wchar_t *dst) {
-    DWORD sz = 0;
-    void *data = ihu_read_file(src, &sz);
-    if (!data) return;
-    HANDLE hf = CreateFileW(dst, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
-    if (hf != INVALID_HANDLE_VALUE) {
-        DWORD put = 0;
-        if (sz > 0) WriteFile(hf, data, sz, &put, 0);
-        FlushFileBuffers(hf);
-        CloseHandle(hf);
+static const char *t8_mode_short(long m) {
+    switch (m) {
+        case DL_T8_IDLE_WARM: return "IDLE";
+        case DL_T8_PURE_EV:   return "PURE EV";
+        case DL_T8_EV_READY:  return "EV RDY";
+        case DL_T8_REGEN:     return "REGEN";
+        case DL_T8_TWIN_ICE:  return "TWIN AWD";
+        default:              return "PARK";
     }
-    ihu_free(data);
+}
+
+static const wchar_t *t8_mode_wide(long m) {
+    switch (m) {
+        case DL_T8_IDLE_WARM: return L"IDLE";
+        case DL_T8_PURE_EV:   return L"PURE EV";
+        case DL_T8_EV_READY:  return L"EV RDY";
+        case DL_T8_REGEN:     return L"REGEN";
+        case DL_T8_TWIN_ICE:  return L"TWIN AWD";
+        default:              return L"PARK";
+    }
+}
+
+static void update_t8_mode(void) {
+    long rpm = g_dl.rpm > DL_UNSET ? g_dl.rpm : 0;
+    long trq = g_dl.torque_nm > DL_UNSET ? g_dl.torque_nm : 0;
+    long spd = g_dl.speed_kmh > DL_UNSET ? g_dl.speed_kmh : 0;
+    long acc = g_dl.accel_mg;
+
+    if (!g_dl.in_drive) {
+        g_dl.t8_mode = (rpm >= 400) ? DL_T8_IDLE_WARM : DL_T8_PARK;
+    } else if (spd > 3 && (acc < -85 || (rpm >= 400 && trq < -16))) {
+        g_dl.t8_mode = DL_T8_REGEN;
+    } else if (rpm < 400) {
+        g_dl.t8_mode = (spd > 0) ? DL_T8_PURE_EV : DL_T8_EV_READY;
+    } else {
+        g_dl.t8_mode = DL_T8_TWIN_ICE;
+    }
 }
 
 /* =========================================================================
- * 1. SHCORE 0xE80AF000 Live 66 Hz Sub-CPU Reader + Full 4 KB Page Snapshot
+ * 1. SHCORE 0xE80AF000 Live 66 Hz Sub-CPU Reader (RPM, Torque, HP, kW, Mode)
  * ========================================================================= */
 #define OWN_PROCESS      ((HANDLE)0x42)
 #define PMEM_IOCTL_MAP   1u
@@ -205,7 +240,7 @@ static int pmem_init(void) {
         if (!g_kioctl(g_pmem_drv, PMEM_IOCTL_MAP, in, sizeof in, &g_val_page, sizeof g_val_page, &got) || !g_val_page)
             return 0;
     }
-    ihu_log(L"[dim-link] SHCORE 0xE80AF000 verified & mapped");
+    ihu_log(L"[dim-link] SHCORE 0xE80AF000 verified & mapped (66 Hz)");
     return 1;
 }
 
@@ -217,31 +252,48 @@ static void pmem_close(void) {
     }
 }
 
+static void compute_mech_power(long rpm, long trq_nm) {
+    if (rpm > 0 && trq_nm > 0) {
+        long kw10 = (long)(((long long)trq_nm * (long long)rpm * 10LL) / 9549LL);
+        long hp   = (long)(((long long)trq_nm * (long long)rpm + 3511LL) / 7023LL);
+        g_dl.power_kw_x10 = kw10;
+        g_dl.power_hp     = hp;
+        if (kw10 > g_dl.peak_power_kw_x10) g_dl.peak_power_kw_x10 = kw10;
+        if (hp   > g_dl.peak_power_hp)     g_dl.peak_power_hp     = hp;
+    } else {
+        g_dl.power_kw_x10 = 0;
+        g_dl.power_hp     = 0;
+    }
+}
+
 static int pmem_poll(void) {
     if (!g_val_page || !g_rpmem) return 0;
     BYTE a[SH_MSG_LEN], b[SH_MSG_LEN];
     DWORD g1 = 0, g2 = 0;
     if (!g_rpmem(OWN_PROCESS, (const BYTE *)g_val_page + SH_MSG_OFF, a, SH_MSG_LEN, &g1) || g1 != SH_MSG_LEN) return 0;
     if (!g_rpmem(OWN_PROCESS, (const BYTE *)g_val_page + SH_MSG_OFF, b, SH_MSG_LEN, &g2) || g2 != SH_MSG_LEN) return 0;
-    if (memcmp(a, b, SH_MSG_LEN) != 0) return 1; /* Torn read: keep prior live values, do NOT fall back to demo! */
+    if (memcmp(a, b, SH_MSG_LEN) != 0) return 1; /* Torn read: keep prior live values */
     const BYTE *m = a + 4;
     if (rd_le32(a) != 0x23u || m[0] != 0x30 || m[1] != 0x00 || m[2] != 0x0F) return 1;
     int raw_rpm = rd_le16(m + 5);
     if (raw_rpm > 18000) return 1;
     if (!g_dl.demo_mode) {
+        long rpm = raw_rpm / 2;
         long trq = (rd_le16(m + 0x0E) - 2047) * 4;
-        g_dl.rpm       = raw_rpm / 2;
+        g_dl.rpm       = rpm;
         g_dl.torque_nm = trq;
         if (trq > g_dl.peak_torque_nm) g_dl.peak_torque_nm = trq;
+        compute_mech_power(rpm, trq);
         g_dl.shaft_raw = rd_le16(m + 0x0C) - 0x4000;
         g_dl.in_drive  = (m[0x13] == 1) ? 1 : 0;
+        update_t8_mode();
     }
     return 1;
 }
 
 /* =========================================================================
- * 2. Live QtVictoriaIF.dll: QVICIFCarStat (Speed/Heading) + QVICIFCarSignal
- *    Verified against IHU 3.2 QtVictoriaIF.dll (0x1002FA98 & 0x1002FF5C)
+ * 2. Live QtVictoriaIF.dll: CarStat (Speed/Heading/0-100/2-Axis G) +
+ *    CarSignal (Range/Doors/Tyres/PowerMode) + Location (GNSS Trip Distance)
  * ========================================================================= */
 typedef struct {
     int           night;
@@ -266,10 +318,12 @@ typedef struct {
     unsigned char  pad;
 } VicCarSigExt; /* 0x0E = 14 bytes */
 
-static void carstat_noop(void *self) { (void)self; }
+static void cb_noop(void *self) { (void)self; }
 
-static DWORD g_prev_spd_ms = 0;
+static DWORD g_prev_spd_ms  = 0;
 static long  g_prev_spd_kmh = DL_UNSET;
+static long  g_prev_hdg_10  = DL_UNSET;
+static DWORD g_z100_t0_ms   = 0;
 
 static void carstat_moved(void *self, int x, int y, unsigned both) {
     (void)self; (void)x; (void)y;
@@ -277,30 +331,183 @@ static void carstat_moved(void *self, int x, int y, unsigned both) {
     long spd  = (long)(both >> 16);
     long hdg  = (long)(both & 0xFFFFu);
     if (!g_dl.demo_mode && spd >= 0 && spd < 350) {
+        if (spd > g_dl.top_speed_kmh) g_dl.top_speed_kmh = spd;
+
+        long long_mg = g_dl.accel_mg;
+        long lat_mg  = g_dl.lat_g_mg;
+
         if (g_prev_spd_kmh > DL_UNSET && now > g_prev_spd_ms) {
             DWORD dt = now - g_prev_spd_ms;
-            if (dt >= 80 && dt <= 2500) {
-                /* 1 km/h/s = 0.2778 m/s^2 = 28.32 milli-g */
-                g_dl.accel_mg = ((spd - g_prev_spd_kmh) * 28320L) / (long)dt;
+            if (dt >= 60 && dt <= 2500) {
+                /* Longitudinal G: 1 km/h/s = 28.32 milli-g */
+                long_mg = ((spd - g_prev_spd_kmh) * 28320L) / (long)dt;
+                g_dl.accel_mg = long_mg;
+
+                /* Centripetal Lateral Cornering G: v * d(theta)/dt = spd * dhdg10 * 49 / dt */
+                if (hdg <= 3600 && g_prev_hdg_10 > DL_UNSET && spd >= 5) {
+                    long dh = hdg - g_prev_hdg_10;
+                    if (dh > 1800)  dh -= 3600;
+                    if (dh < -1800) dh += 3600;
+                    lat_mg = (spd * dh * 49L) / (long)dt;
+                    if (lat_mg > 1500)  lat_mg = 1500;
+                    if (lat_mg < -1500) lat_mg = -1500;
+                    g_dl.lat_g_mg = lat_mg;
+                } else if (spd < 5) {
+                    lat_mg = 0;
+                    g_dl.lat_g_mg = 0;
+                }
             }
         }
+
+        unsigned long comb_g = isqrt64((unsigned long long)(long_mg * long_mg) +
+                                       (unsigned long long)(lat_mg * lat_mg));
+        if ((long)comb_g > g_dl.peak_g_mg) g_dl.peak_g_mg = (long)comb_g;
+
+        /* Auto-armed 0-100 km/h (or 0-60 mph = 97 km/h when miles selected) stopwatch */
+        long target_kmh = g_dl.range_unit ? 97 : 100;
+        if (spd == 0) {
+            if (g_dl.z100_state != DL_Z100_DONE) g_dl.z100_ms = 0;
+            g_dl.z100_state = DL_Z100_ARMED;
+            g_z100_t0_ms    = 0;
+        } else if (g_dl.z100_state == DL_Z100_ARMED ||
+                   (g_dl.z100_state == DL_Z100_DONE && g_prev_spd_kmh == 0)) {
+            g_dl.z100_state = DL_Z100_TIMING;
+            g_z100_t0_ms    = (g_prev_spd_ms && (now - g_prev_spd_ms < 1000u)) ? g_prev_spd_ms : now;
+            g_dl.z100_ms    = (long)(now - g_z100_t0_ms);
+        } else if (g_dl.z100_state == DL_Z100_TIMING) {
+            DWORD elapsed = now - g_z100_t0_ms;
+            if (elapsed > 35000u) {
+                /* Aborted slow roll; wait for next stop */
+                g_dl.z100_state = DL_Z100_WAIT;
+            } else if (spd >= target_kmh) {
+                g_dl.z100_ms    = (long)elapsed;
+                g_dl.z100_state = DL_Z100_DONE;
+                if (g_dl.best_z100_ms == 0 || (long)elapsed < g_dl.best_z100_ms) {
+                    g_dl.best_z100_ms = (long)elapsed;
+                }
+            } else {
+                g_dl.z100_ms = (long)elapsed;
+            }
+        }
+
         g_prev_spd_kmh     = spd;
         g_prev_spd_ms      = now;
+        g_prev_hdg_10      = (hdg <= 3600) ? hdg : DL_UNSET;
         g_dl.speed_kmh     = spd;
         g_dl.heading_deg10 = (hdg <= 3600) ? hdg : DL_UNSET;
         g_dl.speed_updates++;
+        update_t8_mode();
     }
 }
 
 static void *const g_carstat_vtbl[8] = {
-    (void *)carstat_noop,  (void *)carstat_noop, (void *)carstat_noop, (void *)carstat_moved,
-    (void *)carstat_noop,  (void *)carstat_noop, (void *)carstat_noop, (void *)carstat_moved
+    (void *)cb_noop, (void *)cb_noop, (void *)cb_noop, (void *)carstat_moved,
+    (void *)cb_noop, (void *)cb_noop, (void *)cb_noop, (void *)carstat_moved
 };
 static struct { void *const *vtbl; } g_carstat_cb = { g_carstat_vtbl };
+
+/* AbstractQVICIFCarSignalCallBack: vtable[3] = notifyPowerModeStatus(int) (0x10030454) */
+static void carsig_power_mode(void *self, int pm) {
+    (void)self;
+    if (!g_dl.demo_mode && pm >= 0 && pm <= 16) {
+        g_dl.power_mode = pm;
+    }
+}
+static void *const g_carsig_vtbl[8] = {
+    (void *)cb_noop, (void *)cb_noop, (void *)cb_noop, (void *)carsig_power_mode,
+    (void *)cb_noop, (void *)cb_noop, (void *)cb_noop, (void *)cb_noop
+};
+static struct { void *const *vtbl; } g_carsig_cb = { g_carsig_vtbl };
+
+/* QVICIFLocation GNSS callback (milli-arcseconds: 1 mas = 30.87 mm, never logged!) */
+static volatile int      g_gps_lon = 0, g_gps_lat = 0;
+static volatile unsigned g_gps_seq = 0;
+static unsigned          g_gps_seen = 0;
+static int               g_gps_has_prev = 0;
+static int               g_gps_prev_lon = 0, g_gps_prev_lat = 0;
+static unsigned long long g_trip_mm = 0;
+
+static void gps_fix_cb(void *self, int lon_mas, int lat_mas, unsigned a, unsigned b,
+                       unsigned c, unsigned d, const void *sats, int n) {
+    (void)self; (void)a; (void)b; (void)c; (void)d; (void)sats; (void)n;
+    unsigned k = g_gps_seq;
+    __atomic_store_n(&g_gps_seq, k + 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_gps_lon, lon_mas, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_gps_lat, lat_mas, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_gps_seq, k + 2u, __ATOMIC_SEQ_CST);
+}
+
+#define GN (void *)cb_noop
+static void *const g_loc_vtbl[24] = {
+    GN, (void *)gps_fix_cb, GN, GN, GN, GN, GN, GN,
+    GN, GN, GN, GN, GN, GN, GN, GN,
+    GN, GN, GN, GN, GN, GN, GN, GN
+};
+#undef GN
+static struct { void *const *vtbl; } g_loc_cb = { g_loc_vtbl };
+
+/* cos(lat) in 1/1024 fixed-point for 0, 10, 20, ..., 90 deg */
+static int cos1024_from_lat_mas(int lat_mas) {
+    static const int tab[10] = { 1024, 1008, 962, 887, 784, 658, 512, 350, 178, 0 };
+    if (lat_mas < 0) lat_mas = -lat_mas;
+    int deg10 = lat_mas / 360000; /* 0.1 deg (0..900) */
+    if (deg10 >= 900) return 0;
+    int idx = deg10 / 100;
+    int rem = deg10 % 100;
+    return tab[idx] + ((tab[idx + 1] - tab[idx]) * rem) / 100;
+}
+
+static void gps_integrate_step(void) {
+    if (g_dl.demo_mode) return;
+    unsigned seq = __atomic_load_n(&g_gps_seq, __ATOMIC_SEQ_CST);
+    if ((seq & 1u) || (seq / 2u) == g_gps_seen) return;
+    int lon = __atomic_load_n(&g_gps_lon, __ATOMIC_SEQ_CST);
+    int lat = __atomic_load_n(&g_gps_lat, __ATOMIC_SEQ_CST);
+    if (seq != __atomic_load_n(&g_gps_seq, __ATOMIC_SEQ_CST)) return;
+    g_gps_seen = seq / 2u;
+
+    /* Valid Earth bounds in milli-arcseconds (exclude 0,0) */
+    if ((lon == 0 && lat == 0) ||
+        lon < -648000000 || lon > 648000000 ||
+        lat < -324000000 || lat > 324000000) {
+        return;
+    }
+    g_dl.gps_fixes++;
+
+    if (!g_gps_has_prev) {
+        g_gps_prev_lon = lon;
+        g_gps_prev_lat = lat;
+        g_gps_has_prev = 1;
+        return;
+    }
+
+    long long dlat = (long long)lat - (long long)g_gps_prev_lat;
+    long long dlon = (long long)lon - (long long)g_gps_prev_lon;
+    long long c1024 = cos1024_from_lat_mas(lat);
+
+    long long north_mm = (dlat * 3087LL) / 100LL;
+    long long east_mm  = (((dlon * c1024) / 1024LL) * 3087LL) / 100LL;
+    unsigned long step_mm = isqrt64((unsigned long long)(north_mm * north_mm) +
+                                    (unsigned long long)(east_mm * east_mm));
+
+    /* Reject stationary GNSS wander (< 5 m when parked) and teleport jumps (> 500 m) */
+    int moving = (g_dl.speed_kmh > 1) || (step_mm >= 5000u);
+    if (moving && step_mm >= 800u && step_mm <= 500000u) {
+        g_trip_mm += step_mm;
+        g_dl.trip_dist_m = (long)(g_trip_mm / 1000ULL);
+        g_gps_prev_lon = lon;
+        g_gps_prev_lat = lat;
+    } else if (step_mm > 500000u) {
+        g_gps_prev_lon = lon;
+        g_gps_prev_lat = lat;
+    }
+}
 
 static struct {
     int            looked;
     int            stat_active;
+    int            sig_cb_active;
+    int            loc_active;
     void        *(*stat_inst)(void);
     void         (*stat_init)(void *);
     unsigned char(*stat_add)(void *, const void *);
@@ -308,8 +515,16 @@ static struct {
     void         (*stat_notify)(void *, int);
     void        *(*sig_inst)(void);
     void         (*sig_init)(void *);
+    unsigned char(*sig_add)(void *, const void *);
+    unsigned char(*sig_del)(void *, const void *);
+    void         (*sig_req_pm)(void *);
     void        *(*sig_info)(void *, void *);
     void        *(*sig_ext)(void *, void *);
+    void        *(*loc_inst)(void);
+    void         (*loc_init)(void *);
+    unsigned char(*loc_on)(void *, const void *);
+    unsigned char(*loc_off)(void *);
+    unsigned char(*loc_req)(void *, int);
     void          *sig_obj;
     unsigned char  last_info_raw[64];
     unsigned char  last_ext_raw[32];
@@ -329,8 +544,17 @@ static void vicif_init(void) {
 
     vic.sig_inst    = (void *(*)(void))GetProcAddressW(m, L"?GetInstance@QVICIFCarSignal@@SAPAV1@XZ");
     vic.sig_init    = (void (*)(void *))GetProcAddressW(m, L"?Initialize@QVICIFCarSignal@@QAAXXZ");
+    vic.sig_add     = (unsigned char (*)(void *, const void *))GetProcAddressW(m, L"?AddEventCallback@QVICIFCarSignal@@QAA_NPBVAbstractQVICIFCarSignalCallBack@@@Z");
+    vic.sig_del     = (unsigned char (*)(void *, const void *))GetProcAddressW(m, L"?DeleteEventCallback@QVICIFCarSignal@@QAA_NPBVAbstractQVICIFCarSignalCallBack@@@Z");
+    vic.sig_req_pm  = (void (*)(void *))GetProcAddressW(m, L"?RequestPowerModeStatus@QVICIFCarSignal@@QBAXXZ");
     vic.sig_info    = (void *(*)(void *, void *))GetProcAddressW(m, L"?GetInfo@QVICIFCarSignal@@QBA?AUQVICIF_CarSignal_Info@@XZ");
     vic.sig_ext     = (void *(*)(void *, void *))GetProcAddressW(m, L"?GetInfoExtension@QVICIFCarSignal@@QBA?AUQVICIF_CarSignal_Info_Extension@@XZ");
+
+    vic.loc_inst    = (void *(*)(void))GetProcAddressW(m, L"?GetInstance@QVICIFLocation@@SAPAV1@XZ");
+    vic.loc_init    = (void (*)(void *))GetProcAddressW(m, L"?Initialize@QVICIFLocation@@QAAXXZ");
+    vic.loc_on      = (unsigned char (*)(void *, const void *))GetProcAddressW(m, L"?SetOnEventCallback@QVICIFLocation@@QAA_NPAVAbstractQVICIFLocationCallback@@@Z");
+    vic.loc_off     = (unsigned char (*)(void *))GetProcAddressW(m, L"?SetOffEventCallback@QVICIFLocation@@QAA_NXZ");
+    vic.loc_req     = (unsigned char (*)(void *, int))GetProcAddressW(m, L"?RequestGNSSData@QVICIFLocation@@QBA_N_N@Z");
 
     long status_bits = 0;
     if (vic.sig_inst && vic.sig_init && vic.sig_info && vic.sig_ext) {
@@ -338,6 +562,12 @@ static void vicif_init(void) {
         if (vic.sig_obj) {
             vic.sig_init(vic.sig_obj);
             status_bits |= 2;
+            if (vic.sig_add && vic.sig_req_pm) {
+                if (vic.sig_add(vic.sig_obj, &g_carsig_cb) & 0xFFu) {
+                    vic.sig_cb_active = 1;
+                    vic.sig_req_pm(vic.sig_obj);
+                }
+            }
         }
     }
     if (vic.stat_inst && vic.stat_init && vic.stat_add && vic.stat_del && vic.stat_notify) {
@@ -351,8 +581,21 @@ static void vicif_init(void) {
             }
         }
     }
+    if (vic.loc_inst && vic.loc_init && vic.loc_on && vic.loc_off && vic.loc_req) {
+        void *lo = vic.loc_inst();
+        if (lo) {
+            vic.loc_init(lo);
+            if ((vic.loc_on(lo, &g_loc_cb) & 0xFFu) && (vic.loc_req(lo, 1) & 0xFFu)) {
+                vic.loc_active = 1;
+                status_bits |= 4;
+            } else {
+                vic.loc_req(lo, 0);
+                vic.loc_off(lo);
+            }
+        }
+    }
     g_dl.carstat_ok = status_bits;
-    ihu_log(L"[dim-link] QtVictoriaIF car telemetry bound (mask=%d)", (int)status_bits);
+    ihu_log(L"[dim-link] QtVictoriaIF telemetry bound (mask=%d)", (int)status_bits);
 }
 
 static void vicif_poll(void) {
@@ -362,7 +605,6 @@ static void vicif_poll(void) {
     memset(&inf, 0, sizeof inf);
     memset(&ext, 0, sizeof ext);
 
-    /* MSVC WinCE ARM C++ struct return: r0 = this, r1 = out_ptr */
     vic.sig_info(vic.sig_obj, &inf);
     vic.sig_ext(vic.sig_obj, &ext);
     memcpy(vic.last_info_raw, inf.raw, sizeof vic.last_info_raw);
@@ -388,12 +630,31 @@ static void vicif_poll(void) {
                                ((unsigned)(ext.s.door[3] & 0xFu) << 12) |
                                ((unsigned)(ext.s.door[4] & 0xFu) << 16) |
                                ((unsigned)(ext.s.roof & 0xFu) << 20));
+
+    /* Car-verified on V90 T8 (`dim_probe.txt`): door[i] == 2 is CLOSED, roof == 0 is CLOSED */
+    int open_cnt = 0;
+    for (int i = 0; i < 5; ++i) {
+        unsigned d = ext.s.door[i] & 0xFu;
+        if (d != 0u && d != 2u) open_cnt++;
+    }
+    if ((ext.s.roof & 0xFu) != 0u && (ext.s.roof & 0xFu) != 2u) open_cnt++;
+    g_dl.open_doors_cnt = open_cnt;
+
     if (ext.s.climate != 0xFFFFu && ext.s.climate != 0u) {
         g_dl.climate_raw = (long)ext.s.climate;
     }
 }
 
 static void vicif_stop(void) {
+    if (vic.loc_active && vic.loc_inst && vic.loc_req && vic.loc_off) {
+        void *lo = vic.loc_inst();
+        if (lo) { vic.loc_req(lo, 0); vic.loc_off(lo); }
+        vic.loc_active = 0;
+    }
+    if (vic.sig_cb_active && vic.sig_obj && vic.sig_del) {
+        vic.sig_del(vic.sig_obj, &g_carsig_cb);
+        vic.sig_cb_active = 0;
+    }
     if (vic.stat_active && vic.stat_inst && vic.stat_notify && vic.stat_del) {
         void *st = vic.stat_inst();
         if (st) {
@@ -405,8 +666,111 @@ static void vicif_stop(void) {
 }
 
 /* =========================================================================
- * 3. Entertainment Audio Focus + Silent 48 kHz PCM Keepalive (Media Source)
- *    Makes QtArbiter + DIMManager activate DIM Link's 8-row DIM Menu & SoundArea!
+ * 3. Read-Only AppSettingLib.dll (APS Shared Memory) Telemetry & CarConfig
+ *    Verified against IHU 3.2 AppSettingLib.dll (0x41F715D0 & 0x41F78120)
+ * ========================================================================= */
+static unsigned int g_aps_car_obj[128] __attribute__((aligned(8)));
+static unsigned int g_aps_usr_obj[128] __attribute__((aligned(8)));
+
+static struct {
+    int            looked;
+    int            car_built;
+    int            usr_built;
+    void        *(*car_ctor)(void *);
+    void         (*car_dtor)(void *);
+    unsigned char(*get_tank)(void *);
+    unsigned char(*get_pstar)(void *);
+    void        *(*usr_ctor)(void *);
+    void         (*usr_dtor)(void *);
+    short        (*get_temp_drv)(void *);
+    int          (*get_fuel_cur)(void *);
+    int          (*get_fuel_avg)(void *);
+    unsigned char(*get_tyre_p)(void *, unsigned char);
+    unsigned char ty_raw[4];
+} aps;
+
+static void aps_init(void) {
+    if (aps.looked || !g_dl.real_wince) return;
+    aps.looked = 1;
+    HANDLE m = LoadLibraryW(L"AppSettingLib.dll");
+    if (!m) return;
+
+    aps.car_ctor     = (void *(*)(void *))GetProcAddressW(m, L"??0APS_SharedMemoryCarConfigGetter@@QAA@XZ");
+    aps.car_dtor     = (void (*)(void *))GetProcAddressW(m, L"??1APS_SharedMemoryCarConfigGetter@@UAA@XZ");
+    aps.get_tank     = (unsigned char (*)(void *))GetProcAddressW(m, L"?GetFuelTankVolume@APS_SharedMemoryCarConfigGetter@@QAAEXZ");
+    aps.get_pstar    = (unsigned char (*)(void *))GetProcAddressW(m, L"?GetPolestarLevel@APS_SharedMemoryCarConfigGetter@@QAAEXZ");
+
+    aps.usr_ctor     = (void *(*)(void *))GetProcAddressW(m, L"??0APS_UserDataSetting@@QAA@XZ");
+    aps.usr_dtor     = (void (*)(void *))GetProcAddressW(m, L"??1APS_UserDataSetting@@UAA@XZ");
+    aps.get_temp_drv = (short (*)(void *))GetProcAddressW(m, L"?GetTempDriver@APS_UserDataSetting@@QAAFXZ");
+    aps.get_fuel_cur = (int (*)(void *))GetProcAddressW(m, L"?GetCurrentFuelConsumption@APS_UserDataSetting@@QAAHXZ");
+    aps.get_fuel_avg = (int (*)(void *))GetProcAddressW(m, L"?GetAvgFuelConsumption@APS_UserDataSetting@@QAAHXZ");
+    aps.get_tyre_p   = (unsigned char (*)(void *, unsigned char))GetProcAddressW(m, L"?GetTirePressure@APS_UserDataSetting@@QAAEE@Z");
+
+    if (aps.car_ctor && aps.car_dtor && aps.get_tank) {
+        memset(g_aps_car_obj, 0, sizeof g_aps_car_obj);
+        aps.car_ctor(g_aps_car_obj);
+        aps.car_built = 1;
+        unsigned char tv = aps.get_tank(g_aps_car_obj);
+        if (tv > 0 && tv < 200) g_dl.tank_liters = (long)tv;
+        if (aps.get_pstar) g_dl.polestar_lv = (long)aps.get_pstar(g_aps_car_obj);
+    }
+
+    if (aps.usr_ctor && aps.usr_dtor) {
+        memset(g_aps_usr_obj, 0, sizeof g_aps_usr_obj);
+        aps.usr_ctor(g_aps_usr_obj);
+        aps.usr_built = 1;
+    }
+
+    if (aps.car_built || aps.usr_built) {
+        g_dl.aps_ok = 1;
+        ihu_log(L"[dim-link] AppSettingLib APS shared memory bound (tank=%d L)",
+                (int)g_dl.tank_liters);
+    }
+}
+
+static void aps_poll(void) {
+    if (!aps.usr_built || g_dl.demo_mode) return;
+    if (aps.get_temp_drv) {
+        short td = aps.get_temp_drv(g_aps_usr_obj);
+        if (td > 0 && td < 1000) g_dl.driver_temp_raw = (long)td;
+    }
+    if (aps.get_fuel_cur) {
+        int fc = aps.get_fuel_cur(g_aps_usr_obj);
+        if (fc > 0 && fc < 60000 && g_dl.fuel_now_raw <= 0) g_dl.fuel_now_raw = fc;
+    }
+    if (aps.get_fuel_avg) {
+        int fa = aps.get_fuel_avg(g_aps_usr_obj);
+        if (fa > 0 && fa < 60000 && g_dl.fuel_avg_raw <= 0) g_dl.fuel_avg_raw = fa;
+    }
+    if (aps.get_tyre_p) {
+        int valid_sum = 0, valid_n = 0;
+        for (unsigned char w = 0; w < 4; ++w) {
+            unsigned char p = aps.get_tyre_p(g_aps_usr_obj, w);
+            aps.ty_raw[w] = p;
+            if (p > 20u && p <= 0xFCu) {
+                /* AE86-AE89: 2.5 kPa per count */
+                valid_sum += ((int)p * 5) / 2;
+                valid_n++;
+            }
+        }
+        if (valid_n > 0) g_dl.aps_tyre_kpa = valid_sum / valid_n;
+    }
+}
+
+static void aps_stop(void) {
+    if (aps.usr_built && aps.usr_dtor) {
+        aps.usr_dtor(g_aps_usr_obj);
+        aps.usr_built = 0;
+    }
+    if (aps.car_built && aps.car_dtor) {
+        aps.car_dtor(g_aps_car_obj);
+        aps.car_built = 0;
+    }
+}
+
+/* =========================================================================
+ * 4. Entertainment Audio Focus + Silent 48 kHz PCM Keepalive (Media Source)
  * ========================================================================= */
 typedef struct { WORD tag, channels; DWORD rate, bytes; WORD block, bits, extra; } WaveFmtCE;
 typedef struct WaveHdrCE {
@@ -461,7 +825,6 @@ static struct {
     int             tries;
 } aud;
 
-/* Runs strictly on main Qt thread (via dim_bridge_gui_tick) so QtVictoriaIF IPC is 100% race-free */
 static void media_focus_gui_step(DWORD now) {
     if (!g_dl.real_wince) return;
     if (!aud.looked) {
@@ -515,13 +878,11 @@ static void media_focus_gui_step(DWORD now) {
             aud.tries++;
         }
     } else if (now - aud.last_ask_ms >= 1200u) {
-        /* Periodic keepalive while owning Entertainment focus */
         aud.req_ent(aud.res);
         aud.last_ask_ms = now | 1u;
     }
 }
 
-/* Pure Win32 C waveOut worker (zero C++ QtVictoriaIF calls on worker thread!) */
 static DWORD media_focus_worker(void *arg) {
     (void)arg;
     if (!g_dl.real_wince) return 0;
@@ -608,166 +969,7 @@ static DWORD media_focus_worker(void *arg) {
 }
 
 /* =========================================================================
- * 4. Winsock2 (WS2.dll): UDP :55555 External Bridge + APIX2 198.18.24.1 Probe
- * ========================================================================= */
-#define AF_INET_CE       2
-#define SOCK_STREAM_CE   1
-#define SOCK_DGRAM_CE    2
-#define IPPROTO_TCP_CE   6
-#define IPPROTO_UDP_CE   17
-#define INVALID_SOCK_CE  (~0u)
-#define FIONBIO_CE       0x8004667Eu
-
-typedef struct { WORD wVersion, wHighVersion; char pad[408]; } WSADataCE;
-typedef struct { short sin_family; unsigned short sin_port; unsigned int sin_addr; char sin_zero[8]; } SockAddrInCE;
-typedef struct { unsigned int fd_count; unsigned int fd_array[1]; } FdSet1CE;
-typedef struct { long tv_sec; long tv_usec; } TimeValCE;
-
-static struct {
-    int             ready;
-    int           (*WSAStartup)(WORD, WSADataCE *);
-    int           (*WSACleanup)(void);
-    unsigned int  (*socket)(int, int, int);
-    int           (*closesocket)(unsigned int);
-    int           (*bind)(unsigned int, const SockAddrInCE *, int);
-    int           (*connect)(unsigned int, const SockAddrInCE *, int);
-    int           (*recvfrom)(unsigned int, void *, int, int, SockAddrInCE *, int *);
-    int           (*select)(int, FdSet1CE *, FdSet1CE *, FdSet1CE *, const TimeValCE *);
-    int           (*WSAIoctl)(unsigned int, DWORD, void *, DWORD, void *, DWORD, DWORD *, void *, void *);
-    unsigned int  (*inet_addr)(const char *);
-    unsigned short(*htons)(unsigned short);
-} ws;
-
-static unsigned int g_udp_sock = INVALID_SOCK_CE;
-
-static int ws_init(void) {
-    if (ws.ready) return ws.ready > 0;
-    ws.ready = -1;
-    if (!g_dl.real_wince) return 0;
-    HANDLE h = LoadLibraryW(L"WS2.dll");
-    if (!h) return 0;
-    ws.WSAStartup  = (int (*)(WORD, WSADataCE *))GetProcAddressW(h, L"WSAStartup");
-    ws.WSACleanup  = (int (*)(void))GetProcAddressW(h, L"WSACleanup");
-    ws.socket      = (unsigned int (*)(int, int, int))GetProcAddressW(h, L"socket");
-    ws.closesocket = (int (*)(unsigned int))GetProcAddressW(h, L"closesocket");
-    ws.bind        = (int (*)(unsigned int, const SockAddrInCE *, int))GetProcAddressW(h, L"bind");
-    ws.connect     = (int (*)(unsigned int, const SockAddrInCE *, int))GetProcAddressW(h, L"connect");
-    ws.recvfrom    = (int (*)(unsigned int, void *, int, int, SockAddrInCE *, int *))GetProcAddressW(h, L"recvfrom");
-    ws.select      = (int (*)(int, FdSet1CE *, FdSet1CE *, FdSet1CE *, const TimeValCE *))GetProcAddressW(h, L"select");
-    ws.WSAIoctl    = (int (*)(unsigned int, DWORD, void *, DWORD, void *, DWORD, DWORD *, void *, void *))GetProcAddressW(h, L"WSAIoctl");
-    ws.inet_addr   = (unsigned int (*)(const char *))GetProcAddressW(h, L"inet_addr");
-    ws.htons       = (unsigned short (*)(unsigned short))GetProcAddressW(h, L"htons");
-    if (!ws.WSAStartup || !ws.socket || !ws.closesocket || !ws.connect ||
-        !ws.select || !ws.WSAIoctl || !ws.inet_addr || !ws.htons) {
-        return 0;
-    }
-    WSADataCE wsa;
-    memset(&wsa, 0, sizeof wsa);
-    if (ws.WSAStartup(0x0202, &wsa) != 0) return 0;
-    ws.ready = 1;
-    return 1;
-}
-
-static unsigned int tcp_connect_timeout(const char *ip, unsigned short port, int timeout_ms) {
-    if (!ws_init()) return INVALID_SOCK_CE;
-    unsigned int s = ws.socket(AF_INET_CE, SOCK_STREAM_CE, IPPROTO_TCP_CE);
-    if (s == INVALID_SOCK_CE) return INVALID_SOCK_CE;
-    DWORD nb = 1, ret_b = 0;
-    ws.WSAIoctl(s, FIONBIO_CE, &nb, sizeof nb, 0, 0, &ret_b, 0, 0);
-
-    SockAddrInCE sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sin_family = AF_INET_CE;
-    sa.sin_port   = ws.htons(port);
-    sa.sin_addr   = ws.inet_addr(ip);
-
-    ws.connect(s, &sa, sizeof sa);
-    FdSet1CE wfds = { 1, { s } };
-    FdSet1CE efds = { 1, { s } };
-    TimeValCE tv  = { timeout_ms / 1000, (timeout_ms % 1000) * 1000 };
-    int r = ws.select(0, 0, &wfds, &efds, &tv);
-    if (r <= 0 || wfds.fd_count == 0 || efds.fd_count != 0) {
-        ws.closesocket(s);
-        return INVALID_SOCK_CE;
-    }
-    return s;
-}
-
-static void udp_bridge_init(void) {
-    if (!ws_init() || !ws.bind || !ws.recvfrom || g_udp_sock != INVALID_SOCK_CE) return;
-    unsigned int s = ws.socket(AF_INET_CE, SOCK_DGRAM_CE, IPPROTO_UDP_CE);
-    if (s == INVALID_SOCK_CE) return;
-    DWORD nb = 1, ret_b = 0;
-    ws.WSAIoctl(s, FIONBIO_CE, &nb, sizeof nb, 0, 0, &ret_b, 0, 0);
-    SockAddrInCE sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sin_family = AF_INET_CE;
-    sa.sin_port   = ws.htons(55555);
-    sa.sin_addr   = 0; /* INADDR_ANY */
-    if (ws.bind(s, &sa, sizeof sa) != 0) {
-        ws.closesocket(s);
-        return;
-    }
-    g_udp_sock = s;
-    ihu_log(L"[dim-link] UDP telemetry bridge listening on :55555");
-}
-
-static int match_key(const char *s, const char *k) {
-    while (*k) { if (*s++ != *k++) return 0; }
-    return *s == '=';
-}
-
-static long parse_int_val(const char *s) {
-    int neg = 0;
-    long v = 0;
-    if (*s == '-') { neg = 1; ++s; }
-    else if (*s == '+') { ++s; }
-    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); ++s; }
-    return neg ? -v : v;
-}
-
-/* Parses comma-separated ASCII telemetry e.g. "clt=91,oil=102,boost=85,soc=784,gear=4,odo=239850" */
-static void udp_bridge_poll(void) {
-    if (g_udp_sock == INVALID_SOCK_CE || !ws.recvfrom) return;
-    char pkt[256];
-    for (int k = 0; k < 4; ++k) {
-        FdSet1CE rfds = { 1, { g_udp_sock } };
-        TimeValCE tv  = { 0, 0 };
-        if (ws.select(0, &rfds, 0, 0, &tv) <= 0 || rfds.fd_count == 0) break;
-        SockAddrInCE from;
-        int from_len = sizeof from;
-        int n = ws.recvfrom(g_udp_sock, pkt, (int)sizeof(pkt) - 1, 0, &from, &from_len);
-        if (n <= 0) break;
-        pkt[n] = 0;
-        g_dl.udp_rx_cnt++;
-        if (g_dl.demo_mode) continue;
-
-        const char *p = pkt;
-        while (*p) {
-            while (*p == ' ' || *p == ',' || *p == '\r' || *p == '\n') ++p;
-            if (!*p) break;
-            if      (match_key(p, "clt"))   g_dl.coolant_c      = parse_int_val(p + 4);
-            else if (match_key(p, "oil"))   g_dl.oil_temp_c     = parse_int_val(p + 4);
-            else if (match_key(p, "boost")) g_dl.boost_bar_x100 = parse_int_val(p + 6);
-            else if (match_key(p, "soc"))   g_dl.hv_soc_x10     = parse_int_val(p + 4);
-            else if (match_key(p, "gear"))  g_dl.gear           = parse_int_val(p + 5);
-            else if (match_key(p, "odo"))   g_dl.dim_odo_km     = parse_int_val(p + 4);
-            else if (match_key(p, "spd"))   g_dl.speed_kmh      = parse_int_val(p + 4);
-            else if (match_key(p, "rpm"))   g_dl.rpm            = parse_int_val(p + 4);
-            while (*p && *p != ',' && *p != '\r' && *p != '\n') ++p;
-        }
-    }
-}
-
-static void udp_bridge_close(void) {
-    if (g_udp_sock != INVALID_SOCK_CE && ws.ready > 0) {
-        ws.closesocket(g_udp_sock);
-        g_udp_sock = INVALID_SOCK_CE;
-    }
-}
-
-/* =========================================================================
- * 5. 1-Tap SHCORE 4 KB Page + QtVictoriaIF + APIX2 Probe -> USB
+ * 5. 1-Tap SHCORE 4 KB Page + QtVictoriaIF + APS Snapshot -> USB
  * ========================================================================= */
 static void run_dim_probe_now(void) {
     static char          report[16384];
@@ -780,7 +982,7 @@ static void run_dim_probe_now(void) {
     int on_usb = find_usb_out_dir(out_dir);
 
     p = buf_puts(report, sizeof report, p,
-        "=== VOLVO SPA IHU 3.2 + 12.3\" DIM TELEMETRY & SHCORE SNAPSHOT v0.2.0 ===\r\n");
+        "=== VOLVO SPA IHU 3.2 + 12.3\" DIM TELEMETRY, APS & SHCORE SNAPSHOT v0.2.3 ===\r\n");
     p = buf_puts(report, sizeof report, p, "Snapshot #: ");
     p = buf_puti(report, sizeof report, p, (long)g_dl.probe_snap_cnt);
     p = buf_puts(report, sizeof report, p, "   TickMs: ");
@@ -789,59 +991,60 @@ static void run_dim_probe_now(void) {
     p = buf_puts(report, sizeof report, p, g_dl.shcore_ok == 1 ? "LIVE\r\n" : "UNMAPPED/BENCH\r\n");
     p = buf_puts(report, sizeof report, p, "QtVictoriaIF Mask: ");
     p = buf_puti(report, sizeof report, p, g_dl.carstat_ok);
+    p = buf_puts(report, sizeof report, p, "   APS Bound: ");
+    p = buf_puti(report, sizeof report, p, g_dl.aps_ok);
     p = buf_puts(report, sizeof report, p, "   MediaFocusOwned: ");
     p = buf_puti(report, sizeof report, p, g_dl.media_owned);
     p = buf_puts(report, sizeof report, p, "   QIVIBuiltInDIM: ");
     p = buf_puts(report, sizeof report, p, g_dl.dim_connected ? "BOUND\r\n\r\n" : "NOT_BOUND\r\n\r\n");
 
-    /* [1] Live Decoded Values */
     p = buf_puts(report, sizeof report, p, "[1] Live Decoded Signals:\r\n  RPM=");
     p = buf_puti(report, sizeof report, p, g_dl.rpm);
     p = buf_puts(report, sizeof report, p, "  TorqueNm=");
     p = buf_puti(report, sizeof report, p, g_dl.torque_nm);
-    p = buf_puts(report, sizeof report, p, "  ShaftRaw=");
-    p = buf_puti(report, sizeof report, p, g_dl.shaft_raw);
-    p = buf_puts(report, sizeof report, p, "  InDrive=");
-    p = buf_puti(report, sizeof report, p, g_dl.in_drive);
+    p = buf_puts(report, sizeof report, p, "  PowerHP=");
+    p = buf_puti(report, sizeof report, p, g_dl.power_hp);
+    p = buf_puts(report, sizeof report, p, "  PowerKwX10=");
+    p = buf_puti(report, sizeof report, p, g_dl.power_kw_x10);
+    p = buf_puts(report, sizeof report, p, "  T8Mode=");
+    p = buf_puts(report, sizeof report, p, t8_mode_short(g_dl.t8_mode));
     p = buf_puts(report, sizeof report, p, "\r\n  SpeedKmh=");
     p = buf_puti(report, sizeof report, p, g_dl.speed_kmh);
-    p = buf_puts(report, sizeof report, p, "  HeadingDeg10=");
-    p = buf_puti(report, sizeof report, p, g_dl.heading_deg10);
-    p = buf_puts(report, sizeof report, p, "  RangeDTE=");
+    p = buf_puts(report, sizeof report, p, "  TopSpeed=");
+    p = buf_puti(report, sizeof report, p, g_dl.top_speed_kmh);
+    p = buf_puts(report, sizeof report, p, "  Best0_100ms=");
+    p = buf_puti(report, sizeof report, p, g_dl.best_z100_ms);
+    p = buf_puts(report, sizeof report, p, "  LongGmG=");
+    p = buf_puti(report, sizeof report, p, g_dl.accel_mg);
+    p = buf_puts(report, sizeof report, p, "  LatGmG=");
+    p = buf_puti(report, sizeof report, p, g_dl.lat_g_mg);
+    p = buf_puts(report, sizeof report, p, "  TripMeters=");
+    p = buf_puti(report, sizeof report, p, g_dl.trip_dist_m);
+    p = buf_puts(report, sizeof report, p, "  GPSFixes=");
+    p = buf_puti(report, sizeof report, p, g_dl.gps_fixes);
+    p = buf_puts(report, sizeof report, p, "\r\n  RangeDTE=");
     p = buf_puti(report, sizeof report, p, g_dl.range_km);
-    p = buf_puts(report, sizeof report, p, "  FuelNow=");
-    p = buf_puti(report, sizeof report, p, g_dl.fuel_now_raw);
-    p = buf_puts(report, sizeof report, p, "  FuelAvg=");
-    p = buf_puti(report, sizeof report, p, g_dl.fuel_avg_raw);
+    p = buf_puts(report, sizeof report, p, "  TankLiters=");
+    p = buf_puti(report, sizeof report, p, g_dl.tank_liters);
+    p = buf_puts(report, sizeof report, p, "  PolestarLv=");
+    p = buf_puti(report, sizeof report, p, g_dl.polestar_lv);
+    p = buf_puts(report, sizeof report, p, "  PowerMode=");
+    p = buf_puti(report, sizeof report, p, g_dl.power_mode);
     p = buf_puts(report, sizeof report, p, "  ClimateRaw=");
     p = buf_puti(report, sizeof report, p, g_dl.climate_raw);
+    p = buf_puts(report, sizeof report, p, "  DriverTempAPS=");
+    p = buf_puti(report, sizeof report, p, g_dl.driver_temp_raw);
     p = buf_puts(report, sizeof report, p, "\r\n  DoorsMask=0x");
     p = buf_puthex(report, sizeof report, p, (unsigned)g_dl.doors_mask, 6);
-    p = buf_puts(report, sizeof report, p, "  TyresPacked=0x");
-    p = buf_puthex(report, sizeof report, p, (unsigned)g_dl.tyres_packed, 8);
-    p = buf_puts(report, sizeof report, p, "  DIMReqCnt=");
-    p = buf_puti(report, sizeof report, p, g_dl.dim_req_cnt);
-    p = buf_puts(report, sizeof report, p, "  DIMSelCnt=");
-    p = buf_puti(report, sizeof report, p, g_dl.dim_sel_cnt);
-    p = buf_puts(report, sizeof report, p, "\r\n  RawDoIPState=");
-    p = buf_puti(report, sizeof report, p, g_dl.raw_doip_state);
-    p = buf_puts(report, sizeof report, p, "  RawDoIPRx=");
-    p = buf_puti(report, sizeof report, p, g_dl.raw_doip_rx_cnt);
-    p = buf_puts(report, sizeof report, p, "  CoolantC=");
-    p = buf_puti(report, sizeof report, p, g_dl.coolant_c);
-    p = buf_puts(report, sizeof report, p, "  OilTempC=");
-    p = buf_puti(report, sizeof report, p, g_dl.oil_temp_c);
-    p = buf_puts(report, sizeof report, p, "  BoostX100=");
-    p = buf_puti(report, sizeof report, p, g_dl.boost_bar_x100);
-    p = buf_puts(report, sizeof report, p, "  HVSoCX10=");
-    p = buf_puti(report, sizeof report, p, g_dl.hv_soc_x10);
-    p = buf_puts(report, sizeof report, p, "  Gear=");
-    p = buf_puti(report, sizeof report, p, g_dl.gear);
-    p = buf_puts(report, sizeof report, p, "  OdoKm=");
-    p = buf_puti(report, sizeof report, p, g_dl.dim_odo_km);
+    p = buf_puts(report, sizeof report, p, "  OpenDoors=");
+    p = buf_puti(report, sizeof report, p, g_dl.open_doors_cnt);
+    p = buf_puts(report, sizeof report, p, "  APSTyreRaw=");
+    for (int i = 0; i < 4; ++i) {
+        p = buf_puthex(report, sizeof report, p, aps.ty_raw[i], 2);
+        p = buf_puts(report, sizeof report, p, " ");
+    }
     p = buf_puts(report, sizeof report, p, "\r\n\r\n");
 
-    /* [2] Raw QtVictoriaIF CarSignal_Info (40B) + Extension (14B) */
     p = buf_puts(report, sizeof report, p, "[2] Raw QVICIF_CarSignal_Info (40B) & Extension (14B):\r\n  Info: ");
     for (int i = 0; i < 40; ++i) {
         p = buf_puthex(report, sizeof report, p, vic.last_info_raw[i], 2);
@@ -854,23 +1057,7 @@ static void run_dim_probe_now(void) {
     }
     p = buf_puts(report, sizeof report, p, "\r\n\r\n");
 
-    /* [3] Private APIX2 198.18.24.1:50000 Link Check */
-    p = buf_puts(report, sizeof report, p, "[3] Private APIX2 Ethernet Link to DIM (198.18.24.1:50000):\r\n");
-    if (g_dl.real_wince && ws_init()) {
-        unsigned int s = tcp_connect_timeout("198.18.24.1", 50000, 200);
-        if (s != INVALID_SOCK_CE) {
-            g_dl.apix_50000_open = 1;
-            ws.closesocket(s);
-            p = buf_puts(report, sizeof report, p, "  198.18.24.1:50000 -> OPEN (Direct IHU<->DIM pipe verified)\r\n\r\n");
-        } else {
-            p = buf_puts(report, sizeof report, p, "  198.18.24.1:50000 -> closed/filtered\r\n\r\n");
-        }
-    } else {
-        p = buf_puts(report, sizeof report, p, "  WS2.dll offline simulator mode.\r\n\r\n");
-    }
-
-    /* [4] Full 4 KB SHCORE 0xE80AF000 Sub-CPU Shared SRAM Dump */
-    p = buf_puts(report, sizeof report, p, "[4] SHCORE 0xE80AF000..0xE80AFFFF Non-Zero Mailboxes:\r\n");
+    p = buf_puts(report, sizeof report, p, "[3] SHCORE 0xE80AF000..0xE80AFFFF Non-Zero Mailboxes:\r\n");
     if (g_val_page && g_rpmem) {
         DWORD got = 0;
         memset(sh_page, 0, sizeof sh_page);
@@ -898,8 +1085,6 @@ static void run_dim_probe_now(void) {
                 p = buf_puts(report, sizeof report, p, "\r\n");
                 lines_shown++;
             }
-        } else {
-            p = buf_puts(report, sizeof report, p, "  ReadProcessMemory(0xE80AF000) failed.\r\n");
         }
     } else {
         p = buf_puts(report, sizeof report, p, "  SHCORE unmapped (desktop simulator).\r\n");
@@ -913,13 +1098,7 @@ static void run_dim_probe_now(void) {
         FlushFileBuffers(hf);
         CloseHandle(hf);
     }
-
     if (on_usb) {
-        wchar_t src_log[340], dst_log[360];
-        wsprintfW(src_log, L"%sdata\\view.log", g_base);
-        wsprintfW(dst_log, L"%s\\view.log", out_dir);
-        copy_file_simple(src_log, dst_log);
-
         wsprintfW(out_file, L"%sdata\\dim_probe.txt", g_base);
         HANDLE h2 = CreateFileW(out_file, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
         if (h2 != INVALID_HANDLE_VALUE) {
@@ -946,64 +1125,59 @@ static int tri_wave(unsigned tick, unsigned period, int lo, int hi) {
 static void clear_to_unset(void) {
     g_dl.rpm            = DL_UNSET;
     g_dl.torque_nm      = DL_UNSET;
+    g_dl.power_hp       = DL_UNSET;
+    g_dl.power_kw_x10   = DL_UNSET;
     g_dl.shaft_raw      = DL_UNSET;
+    g_dl.t8_mode        = DL_T8_PARK;
     g_dl.speed_kmh      = DL_UNSET;
     g_dl.heading_deg10  = DL_UNSET;
     g_dl.accel_mg       = 0;
+    g_dl.lat_g_mg       = 0;
     g_dl.range_km       = DL_UNSET;
     g_dl.fuel_now_raw   = DL_UNSET;
     g_dl.fuel_avg_raw   = DL_UNSET;
     g_dl.speed_avg_kmh  = DL_UNSET;
     g_dl.climate_raw    = DL_UNSET;
-    g_dl.coolant_c      = DL_UNSET;
-    g_dl.oil_temp_c     = DL_UNSET;
-    g_dl.oil_press_kpa  = DL_UNSET;
-    g_dl.boost_bar_x100 = DL_UNSET;
-    g_dl.batt_12v_mv    = DL_UNSET;
-    g_dl.hv_soc_x10     = DL_UNSET;
-    g_dl.hv_volt_v      = DL_UNSET;
-    g_dl.hv_curr_x10    = DL_UNSET;
-    g_dl.gear           = DL_UNSET;
-    g_dl.atf_temp_c     = DL_UNSET;
-    g_dl.dim_odo_km     = DL_UNSET;
 }
 
 static void demo_step(DWORD now) {
-    int rpm   = tri_wave(now, 9000, 900, 5400);
-    int speed = tri_wave(now, 18000, 0, 128);
-    int trq   = 40 + ((rpm - 900) * 320) / 4500;
-    int boost = ((rpm - 2100) * 165) / 3300;
+    int speed = tri_wave(now, 16000, 0, 132);
+    int ev_ph = ((now / 16000) % 2) == 1 && speed < 55;
+    int rpm   = ev_ph ? 0 : tri_wave(now, 8000, 900, 5600);
+    int trq   = ev_ph ? 0 : (45 + ((rpm - 900) * 335) / 4700);
 
     g_dl.rpm            = rpm;
     g_dl.torque_nm      = trq;
     if (trq > g_dl.peak_torque_nm) g_dl.peak_torque_nm = trq;
+    compute_mech_power(rpm, trq);
     g_dl.shaft_raw      = speed * 28;
     g_dl.in_drive       = (speed > 0) ? 1 : 0;
     g_dl.speed_kmh      = speed;
+    if (speed > g_dl.top_speed_kmh) g_dl.top_speed_kmh = speed;
     g_dl.heading_deg10  = (now / 25) % 3600;
-    g_dl.accel_mg       = tri_wave(now, 6000, -280, 340);
-    g_dl.range_km       = 540;
-    g_dl.fuel_now_raw   = 58 + (rpm / 120);
-    g_dl.fuel_avg_raw   = 64;
-    g_dl.speed_avg_kmh  = 52;
+    g_dl.accel_mg       = tri_wave(now, 6000, -290, 420);
+    g_dl.lat_g_mg       = tri_wave(now + 1500, 7000, -360, 360);
+    unsigned long cg    = isqrt64((unsigned long long)(g_dl.accel_mg * g_dl.accel_mg) +
+                                  (unsigned long long)(g_dl.lat_g_mg * g_dl.lat_g_mg));
+    if ((long)cg > g_dl.peak_g_mg) g_dl.peak_g_mg = (long)cg;
+    g_dl.z100_state     = DL_Z100_DONE;
+    g_dl.z100_ms        = 5180;
+    g_dl.best_z100_ms   = 5180;
+    g_dl.trip_dist_m    = 12450 + (long)((now / 80) % 5000);
+    g_dl.range_km       = 510;
+    g_dl.fuel_now_raw   = ev_ph ? 0 : (54 + (rpm / 110));
+    g_dl.fuel_avg_raw   = 62;
+    g_dl.speed_avg_kmh  = 49;
+    g_dl.tank_liters    = 70;
     g_dl.climate_raw    = 215;
-    g_dl.coolant_c      = 90;
-    g_dl.oil_temp_c     = 98;
-    g_dl.oil_press_kpa  = 380;
-    g_dl.boost_bar_x100 = boost;
-    g_dl.batt_12v_mv    = 14300;
-    g_dl.hv_soc_x10     = 780;
-    g_dl.hv_volt_v      = 358;
-    g_dl.hv_curr_x10    = 145;
-    g_dl.gear           = 1 + (speed / 22);
-    g_dl.atf_temp_c     = 76;
-    g_dl.dim_odo_km     = 240100;
+    g_dl.driver_temp_raw= 210;
+    g_dl.open_doors_cnt = 0;
+    update_t8_mode();
 }
 
 static DWORD bridge_worker(void *arg) {
     (void)arg;
     g_dl.shcore_ok = pmem_init() ? 1 : 2;
-    udp_bridge_init();
 
     while (!g_quit) {
         DWORD now = GetTickCount();
@@ -1013,32 +1187,15 @@ static DWORD bridge_worker(void *arg) {
             run_dim_probe_now();
         }
 
-        if (g_vcm_exp_req) {
-            g_vcm_exp_req = 0;
-            vcm_exp_run_now(g_base);
-            wchar_t out_dir[320], src_log[340], dst_log[360];
-            if (find_usb_out_dir(out_dir)) {
-                wsprintfW(src_log, L"%sdata\\view.log", g_base);
-                wsprintfW(dst_log, L"%s\\view.log", out_dir);
-                copy_file_simple(src_log, dst_log);
-            }
-        }
-
         if (g_dl.real_wince && !g_dl.demo_mode) {
-            /* STRICT LIVE MODE ON CAR: Never call demo_step()! */
             pmem_poll();
-            udp_bridge_poll();
-            vcm_raw_poll_step(now);
         } else {
-            /* Explicit Demo Mode OR Desktop Preview */
             demo_step(now);
         }
 
         Sleep(15); /* ~66 Hz SHCORE polling */
     }
 
-    vcm_raw_poller_close();
-    udp_bridge_close();
     pmem_close();
     return 0;
 }
@@ -1049,9 +1206,12 @@ void dim_bridge_gui_tick(void) {
     if (!g_dl.real_wince) return;
     DWORD now = GetTickCount();
     vicif_init();
+    aps_init();
+    gps_integrate_step();
     if (!g_dl.demo_mode && (g_last_gui_vic_ms == 0 || now - g_last_gui_vic_ms >= 240u)) {
         g_last_gui_vic_ms = now | 1u;
         vicif_poll();
+        aps_poll();
     }
     media_focus_gui_step(now);
 }
@@ -1101,17 +1261,23 @@ static unsigned char bmp_glyph(char c, int row) {
         case 'G': return ("\x0E\x11\x10\x17\x11\x11\x0F")[row];
         case 'H': return ("\x11\x11\x11\x1F\x11\x11\x11")[row];
         case 'I': return ("\x0E\x04\x04\x04\x04\x04\x0E")[row];
+        case 'J': return ("\x07\x02\x02\x02\x12\x12\x0C")[row];
         case 'K': return ("\x11\x12\x14\x18\x14\x12\x11")[row];
         case 'L': return ("\x10\x10\x10\x10\x10\x10\x1F")[row];
         case 'M': return ("\x11\x1B\x15\x15\x11\x11\x11")[row];
         case 'N': return ("\x11\x19\x15\x13\x11\x11\x11")[row];
         case 'O': return ("\x0E\x11\x11\x11\x11\x11\x0E")[row];
         case 'P': return ("\x1E\x11\x11\x1E\x10\x10\x10")[row];
+        case 'Q': return ("\x0E\x11\x11\x11\x15\x12\x0D")[row];
         case 'R': return ("\x1E\x11\x11\x1E\x14\x12\x11")[row];
         case 'S': return ("\x0F\x10\x10\x0E\x01\x01\x1E")[row];
         case 'T': return ("\x1F\x04\x04\x04\x04\x04\x04")[row];
         case 'U': return ("\x11\x11\x11\x11\x11\x11\x0E")[row];
         case 'V': return ("\x11\x11\x11\x11\x11\x0A\x04")[row];
+        case 'W': return ("\x11\x11\x11\x15\x15\x1B\x11")[row];
+        case 'X': return ("\x11\x11\x0A\x04\x0A\x11\x11")[row];
+        case 'Y': return ("\x11\x11\x0A\x04\x04\x04\x04")[row];
+        case 'Z': return ("\x1F\x01\x02\x04\x08\x10\x1F")[row];
         case '+': return ("\x00\x04\x04\x1F\x04\x04\x00")[row];
         case '-': return ("\x00\x00\x00\x1F\x00\x00\x00")[row];
         case '.': return ("\x00\x00\x00\x00\x00\x0C\x0C")[row];
@@ -1159,42 +1325,37 @@ static int render_card_bmp_file(wchar_t *out_path) {
 
     char num[24];
     int p = 0, pct1 = 10, pct2 = 10;
-    const char *hdr = "ENGINE RPM";
+    const char *hdr = "POWER HP";
     unsigned col1 = 0xF5B324u, col2 = 0x34D0EBu;
 
     if (g_dl.page == DL_PAGE_POWERTRAIN) {
-        hdr = "ENGINE RPM";
-        if (g_dl.rpm > DL_UNSET) {
-            p = buf_puti(num, sizeof num, 0, g_dl.rpm);
-            pct1 = ((int)g_dl.rpm * 100) / 6500;
+        hdr = "POWER HP";
+        if (g_dl.power_hp > DL_UNSET) {
+            p = buf_puti(num, sizeof num, 0, g_dl.power_hp);
+            buf_puts(num, sizeof num, p, "HP");
+            pct1 = ((int)g_dl.power_hp * 100) / 320;
         } else buf_puts(num, sizeof num, 0, "--");
-        pct2 = g_dl.torque_nm > DL_UNSET ? (((int)g_dl.torque_nm + 60) * 100) / 460 : 8;
-    } else if (g_dl.page == DL_PAGE_RANGE_TRIP) {
+        pct2 = g_dl.rpm > DL_UNSET ? ((int)g_dl.rpm * 100) / 6500 : 8;
+    } else if (g_dl.page == DL_PAGE_PERFORMANCE) {
         hdr = "SPEED KMH";
         if (g_dl.speed_kmh > DL_UNSET) {
             p = buf_puti(num, sizeof num, 0, g_dl.speed_kmh);
             pct1 = ((int)g_dl.speed_kmh * 100) / 180;
         } else buf_puts(num, sizeof num, 0, "--");
-        pct2 = g_dl.range_km > DL_UNSET ? ((int)g_dl.range_km * 100) / 700 : 8;
-    } else if (g_dl.page == DL_PAGE_CABIN_TYRE) {
-        hdr = "RANGE KM";
+        pct2 = ((int)g_dl.peak_g_mg * 100) / 1000;
+    } else if (g_dl.page == DL_PAGE_HYBRID_TRIP) {
+        hdr = t8_mode_short(g_dl.t8_mode);
         if (g_dl.range_km > DL_UNSET) {
             p = buf_puti(num, sizeof num, 0, g_dl.range_km);
+            buf_puts(num, sizeof num, p, g_dl.range_unit ? "MI" : "KM");
             pct1 = ((int)g_dl.range_km * 100) / 700;
         } else buf_puts(num, sizeof num, 0, "--");
-        pct2 = ((int)g_dl.illum_level * 100) / 15;
+        pct2 = ((int)(g_dl.trip_dist_m % 100000L) * 100) / 100000;
     } else {
-        hdr = g_dl.raw_doip_rx_cnt > 0 ? "VCM DOIP" : "EXT BRIDGE";
-        if (g_dl.oil_temp_c > DL_UNSET) {
-            p = buf_puti(num, sizeof num, 0, g_dl.oil_temp_c);
-            buf_puts(num, sizeof num, p, "C");
-            pct1 = ((int)g_dl.oil_temp_c * 100) / 130;
-        } else if (g_dl.coolant_c > DL_UNSET) {
-            p = buf_puti(num, sizeof num, 0, g_dl.coolant_c);
-            buf_puts(num, sizeof num, p, "C");
-            pct1 = ((int)g_dl.coolant_c * 100) / 120;
-        } else buf_puts(num, sizeof num, 0, "DOIP");
-        pct2 = (g_dl.raw_doip_rx_cnt > 0 || g_dl.udp_rx_cnt > 0) ? 100 : 12;
+        hdr = "CABIN LUX";
+        buf_puts(num, sizeof num, 0, g_dl.open_doors_cnt == 0 ? "OK" : "OPEN");
+        pct1 = ((int)g_dl.illum_level * 100) / 15;
+        pct2 = g_dl.open_doors_cnt == 0 ? 100 : 30;
     }
 
     if (pct1 < 4) pct1 = 4; else if (pct1 > 100) pct1 = 100;
@@ -1224,88 +1385,84 @@ void dim_bridge_format_menu_row(unsigned int idx, wchar_t *out, int max_chars) {
     long pg = g_dl.page;
     int rpm = g_dl.rpm > DL_UNSET ? (int)g_dl.rpm : 0;
     int trq = g_dl.torque_nm > DL_UNSET ? (int)g_dl.torque_nm : 0;
+    int hp  = g_dl.power_hp > DL_UNSET ? (int)g_dl.power_hp : 0;
+    int kw  = g_dl.power_kw_x10 > DL_UNSET ? (int)(g_dl.power_kw_x10 / 10) : 0;
 
     switch (idx) {
         case DL_ITEM_HERO_A:
             if (pg == DL_PAGE_POWERTRAIN) {
-                if (g_dl.rpm > DL_UNSET)
-                    wsprintfW(out, L"Engine %d RPM  |  %s", rpm, g_dl.in_drive ? L"DRIVE" : L"P/N");
+                if (g_dl.power_hp > DL_UNSET)
+                    wsprintfW(out, L"Power %d HP (%d kW)  |  %d RPM", hp, kw, rpm);
                 else
-                    wsprintfW(out, L"Engine -- RPM");
-            } else if (pg == DL_PAGE_RANGE_TRIP) {
+                    wsprintfW(out, L"Power -- HP  |  -- RPM");
+            } else if (pg == DL_PAGE_PERFORMANCE) {
                 if (g_dl.speed_kmh > DL_UNSET)
-                    wsprintfW(out, L"Speed %d km/h  |  Hdg %d deg", (int)g_dl.speed_kmh,
-                              g_dl.heading_deg10 > DL_UNSET ? (int)(g_dl.heading_deg10 / 10) : 0);
+                    wsprintfW(out, L"Speed %d km/h  (Top %d km/h)", (int)g_dl.speed_kmh, (int)g_dl.top_speed_kmh);
                 else
                     wsprintfW(out, L"Speed -- km/h");
-            } else if (pg == DL_PAGE_CABIN_TYRE) {
-                wsprintfW(out, L"Tyres %x  |  Doors %x", (unsigned)g_dl.tyres_packed, (unsigned)g_dl.doors_mask);
+            } else if (pg == DL_PAGE_HYBRID_TRIP) {
+                wsprintfW(out, L"Mode %s  |  DTE %d %s",
+                          t8_mode_wide(g_dl.t8_mode),
+                          g_dl.range_km > DL_UNSET ? (int)g_dl.range_km : 0,
+                          g_dl.range_unit ? L"mi" : L"km");
             } else {
-                if (g_dl.oil_temp_c > DL_UNSET || g_dl.coolant_c > DL_UNSET)
-                    wsprintfW(out, L"Coolant %d C  |  Oil %d C",
-                              g_dl.coolant_c > DL_UNSET ? (int)g_dl.coolant_c : 0,
-                              g_dl.oil_temp_c > DL_UNSET ? (int)g_dl.oil_temp_c : 0);
-                else
-                    wsprintfW(out, L"DoIP:%d  UDP:%d pkt",
-                              (int)g_dl.raw_doip_rx_cnt, (int)g_dl.udp_rx_cnt);
+                wsprintfW(out, L"Doors: %s  |  Illum %d/15",
+                          g_dl.open_doors_cnt == 0 ? L"ALL SHUT" : L"OPEN",
+                          (int)g_dl.illum_level);
             }
             break;
 
         case DL_ITEM_HERO_B:
             if (pg == DL_PAGE_POWERTRAIN) {
                 if (g_dl.torque_nm > DL_UNSET)
-                    wsprintfW(out, L"Torque %d Nm  (Peak %d Nm)", trq, (int)g_dl.peak_torque_nm);
+                    wsprintfW(out, L"Torque %d Nm  (Peak %d HP / %d Nm)",
+                              trq, (int)g_dl.peak_power_hp, (int)g_dl.peak_torque_nm);
                 else
                     wsprintfW(out, L"Torque -- Nm");
-            } else if (pg == DL_PAGE_RANGE_TRIP) {
-                if (g_dl.range_km > DL_UNSET)
-                    wsprintfW(out, L"Range %d %s  |  Avg %d km/h", (int)g_dl.range_km,
-                              g_dl.range_unit ? L"mi" : L"km",
-                              g_dl.speed_avg_kmh > DL_UNSET ? (int)g_dl.speed_avg_kmh : 0);
+            } else if (pg == DL_PAGE_PERFORMANCE) {
+                if (g_dl.best_z100_ms > 0)
+                    wsprintfW(out, L"0-100 Best %d.%02d s  |  PkG 0.%02d G",
+                              (int)(g_dl.best_z100_ms / 1000), (int)((g_dl.best_z100_ms % 1000) / 10),
+                              (int)((g_dl.peak_g_mg / 10) % 100));
                 else
-                    wsprintfW(out, L"Range -- km");
-            } else if (pg == DL_PAGE_CABIN_TYRE) {
-                wsprintfW(out, L"%s  |  Illum %d/15  |  Clim %d",
-                          g_dl.day_night ? L"Day" : L"Night", (int)g_dl.illum_level,
-                          g_dl.climate_raw > DL_UNSET ? (int)g_dl.climate_raw : 0);
+                    wsprintfW(out, L"0-100 %s  |  Long %d mg",
+                              g_dl.z100_state == DL_Z100_ARMED ? L"ARMED" : L"READY",
+                              (int)g_dl.accel_mg);
+            } else if (pg == DL_PAGE_HYBRID_TRIP) {
+                wsprintfW(out, L"Trip %d.%02d km  |  Avg %d km/h",
+                          (int)(g_dl.trip_dist_m / 1000), (int)((g_dl.trip_dist_m % 1000) / 10),
+                          g_dl.speed_avg_kmh > DL_UNSET ? (int)g_dl.speed_avg_kmh : 0);
             } else {
-                if (g_dl.boost_bar_x100 > DL_UNSET)
-                    wsprintfW(out, L"Boost %d/100 bar  |  HV %d%%",
-                              (int)g_dl.boost_bar_x100,
-                              g_dl.hv_soc_x10 > DL_UNSET ? (int)(g_dl.hv_soc_x10 / 10) : 0);
-                else
-                    wsprintfW(out, L"ESP32 / DIM Bridge Ready");
+                wsprintfW(out, L"Tank %d L  |  Clim %d",
+                          g_dl.tank_liters > DL_UNSET ? (int)g_dl.tank_liters : 0,
+                          g_dl.climate_raw > DL_UNSET ? (int)g_dl.climate_raw : 0);
             }
             break;
 
         case DL_ITEM_HERO_C:
-            if (g_dl.shaft_raw > DL_UNSET)
-                wsprintfW(out, L"Shaft %d  |  FuelNow %d", (int)g_dl.shaft_raw,
-                          g_dl.fuel_now_raw > DL_UNSET ? (int)g_dl.fuel_now_raw : 0);
-            else
-                wsprintfW(out, L"SHCORE %s", g_dl.shcore_ok == 1 ? L"LIVE" : L"SIM");
+            wsprintfW(out, L"T8: %s  |  Shaft %d",
+                      t8_mode_wide(g_dl.t8_mode),
+                      g_dl.shaft_raw > DL_UNSET ? (int)g_dl.shaft_raw : 0);
             break;
 
         case DL_ITEM_NEXT_PAGE:
-            wsprintfW(out, L"[Page %d/4] Next Telemetry >>", (int)(pg + 1));
+            wsprintfW(out, L"[Page %d/4] Next Gauge View >>", (int)(pg + 1));
             break;
 
-        case DL_ITEM_DROP_MARKER:
-            wsprintfW(out, L"[Snapshot] Log CSV (#%d)", (int)g_dl.marker_cnt);
+        case DL_ITEM_RESET_PEAKS:
+            wsprintfW(out, L"[Reset] Clear Peaks, Trip & 0-100");
             break;
 
         case DL_ITEM_TOGGLE_HUD:
             wsprintfW(out, L"[Center HUD] %s", g_dl.dim_hud_overlay ? L"ON -> Turn OFF" : L"OFF -> Turn ON");
             break;
 
-        case DL_ITEM_RUN_PROBE:
-            wsprintfW(out, L"[USB Dump] Save SHCORE #%d", (int)(g_dl.probe_snap_cnt + 1));
+        case DL_ITEM_DROP_MARKER:
+            wsprintfW(out, L"[Snapshot] Log CSV (#%d)", (int)g_dl.marker_cnt);
             break;
 
         default:
-            wsprintfW(out, L"Wheel:%d  Keys:%d  %s",
-                      (int)g_dl.dim_sel_cnt, (int)g_dl.wheel_key_cnt,
-                      g_dl.demo_mode ? L"DEMO" : L"LIVE");
+            wsprintfW(out, L"[USB Dump] Save SHCORE+APS #%d", (int)(g_dl.probe_snap_cnt + 1));
             break;
     }
 }
@@ -1315,7 +1472,7 @@ int dim_bridge_build_sound_area(wchar_t *line0, wchar_t *line1, wchar_t *line2,
     dim_bridge_format_menu_row(DL_ITEM_HERO_A, line0, 64);
     dim_bridge_format_menu_row(DL_ITEM_HERO_B, line1, 64);
     dim_bridge_format_menu_row(DL_ITEM_HERO_C, line2, 64);
-    wsprintfW(line3, L"DIM Link v0.2 P%d/4  |  %s",
+    wsprintfW(line3, L"DIM Link v0.2.3 P%d/4  |  %s",
               (int)(g_dl.page + 1), g_dl.demo_mode ? L"DEMO" : L"66Hz LIVE");
     if (!render_card_bmp_file(bmp_path)) {
         wsprintfW(bmp_path, L"%stile.png", g_base);
@@ -1339,12 +1496,26 @@ void dim_bridge_set_page(int p) {
     if (p >= 0 && p < DL_PAGE_COUNT) g_dl.page = p;
 }
 
+void dim_bridge_reset_peaks(void) {
+    g_dl.peak_torque_nm    = 0;
+    g_dl.peak_power_hp     = 0;
+    g_dl.peak_power_kw_x10 = 0;
+    g_dl.top_speed_kmh     = (g_dl.speed_kmh > 0) ? g_dl.speed_kmh : 0;
+    g_dl.peak_g_mg         = 0;
+    g_dl.z100_ms           = 0;
+    g_dl.best_z100_ms      = 0;
+    g_dl.z100_state        = (g_dl.speed_kmh == 0) ? DL_Z100_ARMED : DL_Z100_WAIT;
+    g_trip_mm              = 0;
+    g_dl.trip_dist_m       = 0;
+    ihu_log(L"[dim-link] session peaks, trip & 0-100 reset");
+}
+
 void dim_bridge_toggle_demo(void) {
     if (g_dl.demo_mode) {
         g_dl.demo_mode = 0;
         if (g_dl.real_wince) {
             clear_to_unset();
-            vcm_raw_poller_reset();
+            dim_bridge_reset_peaks();
         }
     } else {
         g_dl.demo_mode = 1;
@@ -1365,7 +1536,7 @@ void dim_bridge_toggle_hud(void) {
 }
 
 void dim_bridge_drop_marker(const char *source_tag) {
-    char line[360];
+    char line[420];
     int p = 0;
     g_dl.marker_cnt++;
     p = buf_puti(line, sizeof line, p, (long)g_dl.marker_cnt);
@@ -1377,28 +1548,24 @@ void dim_bridge_drop_marker(const char *source_tag) {
     p = buf_puti(line, sizeof line, p, g_dl.rpm);
     p = buf_puts(line, sizeof line, p, ",trqNm=");
     p = buf_puti(line, sizeof line, p, g_dl.torque_nm);
-    p = buf_puts(line, sizeof line, p, ",shaft=");
-    p = buf_puti(line, sizeof line, p, g_dl.shaft_raw);
+    p = buf_puts(line, sizeof line, p, ",hp=");
+    p = buf_puti(line, sizeof line, p, g_dl.power_hp);
+    p = buf_puts(line, sizeof line, p, ",kw10=");
+    p = buf_puti(line, sizeof line, p, g_dl.power_kw_x10);
+    p = buf_puts(line, sizeof line, p, ",mode=");
+    p = buf_puts(line, sizeof line, p, t8_mode_short(g_dl.t8_mode));
     p = buf_puts(line, sizeof line, p, ",spdKmh=");
     p = buf_puti(line, sizeof line, p, g_dl.speed_kmh);
+    p = buf_puts(line, sizeof line, p, ",z100ms=");
+    p = buf_puti(line, sizeof line, p, g_dl.best_z100_ms);
+    p = buf_puts(line, sizeof line, p, ",longMg=");
+    p = buf_puti(line, sizeof line, p, g_dl.accel_mg);
+    p = buf_puts(line, sizeof line, p, ",latMg=");
+    p = buf_puti(line, sizeof line, p, g_dl.lat_g_mg);
+    p = buf_puts(line, sizeof line, p, ",tripM=");
+    p = buf_puti(line, sizeof line, p, g_dl.trip_dist_m);
     p = buf_puts(line, sizeof line, p, ",rangeKm=");
     p = buf_puti(line, sizeof line, p, g_dl.range_km);
-    p = buf_puts(line, sizeof line, p, ",fuelNow=");
-    p = buf_puti(line, sizeof line, p, g_dl.fuel_now_raw);
-    p = buf_puts(line, sizeof line, p, ",clim=");
-    p = buf_puti(line, sizeof line, p, g_dl.climate_raw);
-    p = buf_puts(line, sizeof line, p, ",clt=");
-    p = buf_puti(line, sizeof line, p, g_dl.coolant_c);
-    p = buf_puts(line, sizeof line, p, ",oil=");
-    p = buf_puti(line, sizeof line, p, g_dl.oil_temp_c);
-    p = buf_puts(line, sizeof line, p, ",boost=");
-    p = buf_puti(line, sizeof line, p, g_dl.boost_bar_x100);
-    p = buf_puts(line, sizeof line, p, ",soc=");
-    p = buf_puti(line, sizeof line, p, g_dl.hv_soc_x10);
-    p = buf_puts(line, sizeof line, p, ",gear=");
-    p = buf_puti(line, sizeof line, p, g_dl.gear);
-    p = buf_puts(line, sizeof line, p, ",odo=");
-    p = buf_puti(line, sizeof line, p, g_dl.dim_odo_km);
     p = buf_puts(line, sizeof line, p, "\r\n");
 
     wchar_t out_dir[320], out_file[360];
@@ -1418,12 +1585,6 @@ void dim_bridge_trigger_probe(void) {
     if (g_dl.probe_state != 1) g_probe_req = 1;
 }
 
-void dim_bridge_trigger_vcm_exp(void) {
-    if (g_dl.vcm_exp_state == VCM_EXP_RUNNING) return;
-    g_dl.vcm_exp_state = VCM_EXP_RUNNING;
-    g_vcm_exp_req = 1;
-}
-
 void dim_bridge_on_dim_select(unsigned int item_id) {
     g_dl.dim_sel_cnt++;
     g_dl.dim_last_item = (long)item_id;
@@ -1436,17 +1597,17 @@ void dim_bridge_on_dim_select(unsigned int item_id) {
         case DL_ITEM_NEXT_PAGE:
             dim_bridge_next_page();
             break;
-        case DL_ITEM_DROP_MARKER:
-            dim_bridge_drop_marker("DIM_WHEEL");
+        case DL_ITEM_RESET_PEAKS:
+            dim_bridge_reset_peaks();
             break;
         case DL_ITEM_TOGGLE_HUD:
             dim_bridge_toggle_hud();
             break;
-        case DL_ITEM_RUN_PROBE:
-            dim_bridge_trigger_probe();
+        case DL_ITEM_DROP_MARKER:
+            dim_bridge_drop_marker("DIM_WHEEL");
             break;
         default:
-            dim_bridge_toggle_demo();
+            dim_bridge_trigger_probe();
             break;
     }
 }
@@ -1454,7 +1615,6 @@ void dim_bridge_on_dim_select(unsigned int item_id) {
 void dim_bridge_on_wheel_key(int key_code) {
     g_dl.wheel_key_cnt++;
     ihu_log(L"[dim-link] steering wheel media key 0x%x", (unsigned)key_code);
-    /* Qt::Key_MediaNext = 0x01000083, Qt::Key_MediaPrevious = 0x01000082 */
     if (key_code == 0x01000082) {
         dim_bridge_prev_page();
     } else if (key_code == 0x01000083) {
@@ -1498,4 +1658,5 @@ void dim_bridge_shutdown(void) {
         if (aud.rel_ent) aud.rel_ent(aud.res);
     }
     vicif_stop();
+    aps_stop();
 }

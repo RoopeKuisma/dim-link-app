@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// DIM Link v0.2.2 — Strict-Live Sensus IHU 3.2 <-> 12.3" DIM + Multi-Packet Raw-0x8001 DoIP
+// DIM Link v0.2.3 — Zero-Dongle 66 Hz Power/Torque/RPM, T8 Mode, 0-100 Timer, 2-Axis G, GNSS Trip & APS
 import QtQuick 2.0
 
 Item {
@@ -23,38 +23,52 @@ Item {
     property int dimHudOverlay: 0
     property int shcoreOk: 0
     property int carstatOk: 0
+    property int apsOk: 0
     property int dimConnected: 0
     property int dimHudActive: 0
     property int probeState: 0
     property int probeSnapCnt: 0
-    property int vcmExpState: 0
-    property int rawDoipState: 0
-    property int rawDoipRxCnt: 0
-    property int rawDoipSa: 0
-    property int udpRxCnt: 0
 
-    // Live SHCORE + QtVictoriaIF + Raw-0x8001 DoIP + UDP Bridge Telemetry (-9999 = unset -> "--")
+    // 1. Live 66 Hz SHCORE Powertrain & Mechanical Power (-9999 = unset -> "--")
     property int rpm: -9999
     property int torqueNm: -9999
     property int peakTorqueNm: 0
+    property int powerHp: -9999
+    property int powerKwX10: -9999
+    property int peakPowerHp: 0
+    property int peakPowerKwX10: 0
     property int shaftRaw: -9999
     property int inDrive: 0
+    property int t8Mode: 0
+
+    // 2. Performance: Speed, Auto 0-100 Timer, 2-Axis G-Meter & GNSS Trip
     property int speedKmh: -9999
+    property int topSpeedKmh: 0
     property int headingDeg10: -9999
     property int accelMg: 0
+    property int latGMg: 0
+    property int peakGMg: 0
+    property int z100State: 0
+    property int z100Ms: 0
+    property int bestZ100Ms: 0
+    property int tripDistM: 0
+    property int gpsFixes: 0
+
+    // 3. QtVictoriaIF + AppSettingLib (APS) Range, Fuel, Cabin & Tyres
     property int rangeKm: -9999
     property int rangeUnit: 0
     property int fuelNowRaw: -9999
     property int fuelAvgRaw: -9999
     property int speedAvgKmh: -9999
+    property int tankLiters: -9999
+    property int polestarLv: -9999
+    property int powerMode: -9999
     property int climateRaw: -9999
-    property int coolantC: -9999
-    property int oilTempC: -9999
-    property int boostBarX100: -9999
-    property int hvSocX10: -9999
-    property int gear: -9999
-    property int dimOdoKm: -9999
-    property int batt12vMv: -9999
+    property int driverTempRaw: -9999
+    property int openDoorsCnt: 0
+    property int apsTyreKpa: -9999
+    property int dayNight: 1
+    property int illumLevel: 0
     property int dimSelCnt: 0
     property int markerCnt: 0
 
@@ -65,39 +79,66 @@ Item {
     signal wantsDemo()
     signal wantsMarker()
     signal wantsProbe()
-    signal wantsVcmExp()
+    signal wantsReset()
 
     function isSet(v) {
         return v > -9000;
     }
 
+    function fmt2Dec(whole, hund) {
+        var h = Math.abs(hund) % 100;
+        return whole + "." + (h < 10 ? "0" + h : h);
+    }
+
     function pageTitle() {
-        if (page === 0) return "1/4  POWERTRAIN (66 Hz SHCORE)";
-        if (page === 1) return "2/4  SPEED, RANGE & G-FORCE";
-        if (page === 2) return "3/4  CABIN, DOORS & TYRES";
-        return "4/4  VCM DOIP 0x22 & UDP BRIDGE";
+        if (page === 0) return "1/4  POWERTRAIN: 66 Hz POWER, TORQUE & RPM";
+        if (page === 1) return "2/4  PERFORMANCE: 0-100, 2-AXIS G & GNSS TRIP";
+        if (page === 2) return "3/4  HYBRID & TRIP: T8 MODE, RANGE & FUEL";
+        return "4/4  CABIN & CHASSIS: DOORS, TYRES & APS";
     }
 
     function fmtRpm() {
         return isSet(rpm) ? (rpm + " RPM") : "-- RPM";
     }
 
-    function fmtTorque() {
-        return isSet(torqueNm) ? (torqueNm + " Nm") : "-- Nm";
+    function fmtPowerTorque() {
+        if (!isSet(powerHp) && !isSet(torqueNm)) return "-- HP  \u2022  -- Nm";
+        var hpStr = isSet(powerHp) ? (powerHp + " HP") : "-- HP";
+        if (isSet(powerKwX10)) {
+            var kwWhole = Math.floor(powerKwX10 / 10);
+            var kwDec = Math.abs(powerKwX10 % 10);
+            hpStr = hpStr + " (" + kwWhole + "." + kwDec + " kW)";
+        }
+        var tqStr = isSet(torqueNm) ? (torqueNm + " Nm") : "-- Nm";
+        return hpStr + "  \u2022  " + tqStr;
+    }
+
+    function fmtPeakPower() {
+        var kwWhole = Math.floor(peakPowerKwX10 / 10);
+        var kwDec = Math.abs(peakPowerKwX10 % 10);
+        return "Peak: " + peakPowerHp + " HP (" + kwWhole + "." + kwDec + " kW)  |  " + peakTorqueNm + " Nm";
+    }
+
+    function fmtT8Mode() {
+        var m = "PARK / STANDBY";
+        if (t8Mode === 1) m = "ICE IDLE / WARM";
+        else if (t8Mode === 2) m = "PURE EV (ERAD)";
+        else if (t8Mode === 3) m = "EV READY";
+        else if (t8Mode === 4) m = "REGEN BRAKING";
+        else if (t8Mode === 5) m = "TWIN-ENGINE AWD";
+        var sh = isSet(shaftRaw) ? shaftRaw : "--";
+        return "T8: " + m + "  |  Shaft: " + sh;
+    }
+
+    function t8ModeColor() {
+        if (t8Mode === 2) return "#4ade80";
+        if (t8Mode === 4) return "#38bdf8";
+        if (t8Mode === 5) return "#f5b324";
+        return "#9fb0c4";
     }
 
     function fmtSpeed() {
         return isSet(speedKmh) ? (speedKmh + " km/h") : "-- km/h";
-    }
-
-    function fmtRange() {
-        if (!isSet(rangeKm)) return "-- km";
-        return rangeKm + (rangeUnit === 1 ? " mi" : " km");
-    }
-
-    function fmtGearDrive() {
-        if (gear >= 1 && gear <= 8) return "Gear: D" + gear;
-        return "Drive: " + (inDrive ? "ACTIVE (D)" : "PARK / NEUTRAL");
     }
 
     function fmtHeading() {
@@ -108,75 +149,66 @@ Item {
         return deg + "\u00b0 " + dirs[idx];
     }
 
-    function fmtSignedG() {
-        var s = accelMg >= 0 ? "+" : "-";
-        var a = accelMg >= 0 ? accelMg : -accelMg;
-        var whole = Math.floor(a / 1000);
-        var hund = Math.floor((a % 1000) / 10);
-        return s + whole + "." + (hund < 10 ? "0" + hund : hund) + " G";
+    function fmtSec(ms) {
+        return fmt2Dec(Math.floor(ms / 1000), Math.floor((ms % 1000) / 10)) + " s";
     }
 
-    function fmtExtBoost() {
-        if (!isSet(boostBarX100)) return "-- bar";
-        var s = boostBarX100 >= 0 ? "+" : "-";
-        var a = boostBarX100 >= 0 ? boostBarX100 : -boostBarX100;
-        var whole = Math.floor(a / 100);
-        var frac = a % 100;
-        return s + whole + "." + (frac < 10 ? "0" + frac : frac) + " bar";
+    function fmtZ100() {
+        if (z100State === 2) return fmtSec(z100Ms) + " (RUN)";
+        if (bestZ100Ms > 0) return fmtSec(bestZ100Ms) + " best";
+        if (z100State === 1) return "ARMED (0 km/h)";
+        return "STOP TO ARM";
     }
 
-    function fmtExtTemps() {
-        var c = isSet(coolantC) ? (coolantC + "\u00b0C") : "--";
-        var o = isSet(oilTempC) ? (oilTempC + "\u00b0C") : "--";
-        return "Clt " + c + "  \u2022  Oil " + o;
+    function fmtSignedG(mg) {
+        var s = mg >= 0 ? "+" : "-";
+        var a = Math.abs(mg);
+        return s + fmt2Dec(Math.floor(a / 1000), Math.floor((a % 1000) / 10)) + "G";
     }
 
-    function fmtHvAndBoost() {
-        var b = fmtExtBoost();
-        var hv = isSet(hvSocX10) ? (Math.round(hvSocX10 / 10) + "%") : "--%";
-        return b + "  \u2022  HV " + hv;
+    function fmtGMeter() {
+        var pk = fmt2Dec(Math.floor(peakGMg / 1000), Math.floor((peakGMg % 1000) / 10)) + "G";
+        return "Long " + fmtSignedG(accelMg) + "  |  Lat " + fmtSignedG(latGMg) + "  (Pk " + pk + ")";
     }
 
-    function fmt12vAndOdo() {
-        var v12 = "--V";
-        if (isSet(batt12vMv)) {
-            var tenths = Math.round(batt12vMv / 100);
-            v12 = Math.floor(tenths / 10) + "." + (tenths % 10) + "V";
-        }
-        var odo = isSet(dimOdoKm) ? (dimOdoKm + " km") : "-- km";
-        return "12V: " + v12 + "  |  DIM Odo: " + odo;
+    function fmtRangeTrip() {
+        var r = isSet(rangeKm) ? (rangeKm + (rangeUnit === 1 ? " mi" : " km")) : "-- km";
+        var tr = fmt2Dec(Math.floor(tripDistM / 1000), Math.floor((tripDistM % 1000) / 10)) + " km";
+        return r + "  \u2022  Trip " + tr;
     }
 
-    function doipStatusLine() {
-        if (rawDoipState === 2) return "VCM 0x8001: LIVE (" + rawDoipRxCnt + " pkts)";
-        if (rawDoipState === 1) return "VCM 0x8002 ACK (awaiting 0x62)";
-        if (udpRxCnt > 0) return "UDP :55555 LIVE (" + udpRxCnt + " pkts)";
-        if (rawDoipState === 0) return "VCM 0x8001: Probing\u2026";
-        return "VCM 0x8001: Idle / Tap Check";
+    function fmtFuelTank() {
+        var avg = isSet(speedAvgKmh) ? (speedAvgKmh + " km/h") : "--";
+        var fn = isSet(fuelNowRaw) ? fuelNowRaw : "--";
+        var tk = isSet(tankLiters) ? (tankLiters + " L") : "-- L";
+        return "Avg: " + avg + "  |  Fuel: " + fn + "  |  Tank: " + tk;
+    }
+
+    function fmtCabinDoors() {
+        var d = openDoorsCnt === 0 ? "Doors SHUT" : (openDoorsCnt + " OPEN");
+        return d + "  \u2022  Illum " + illumLevel + "/15";
+    }
+
+    function fmtClimateTyre() {
+        var cl = isSet(climateRaw) ? (Math.floor(climateRaw / 10) + "." + Math.abs(climateRaw % 10) + "\u00b0C") : "--";
+        var dt = isSet(driverTempRaw) ? (Math.floor(driverTempRaw / 10) + "." + Math.abs(driverTempRaw % 10) + "\u00b0C") : "--";
+        var ty = isSet(apsTyreKpa) ? (apsTyreKpa + " kPa") : "ITPMS OK";
+        return "Clim: " + cl + "  |  Set: " + dt + "  |  " + ty;
     }
 
     function linkSummary() {
         var s1 = shcoreOk === 1 ? "SHCORE:66Hz" : (demoMode ? "SHCORE:DEMO" : "SHCORE:WAIT");
-        var s2 = carstatOk > 0 ? "CARSTAT:LIVE" : "CARSTAT:SIM";
-        var s3 = mediaOwned ? "MEDIA:ACTIVE" : (mediaFocus ? "MEDIA:REQ" : "MEDIA:RADIO");
-        var s4 = rawDoipState === 2 ? ("DOIP:LIVE(" + rawDoipRxCnt + ")") : (rawDoipState === 1 ? "DOIP:ACK8002" : ("DIM:" + (dimConnected ? "BOUND" : "SIM")));
+        var s2 = (carstatOk & 4) ? ("GNSS:LIVE(" + gpsFixes + ")") : (carstatOk > 0 ? "CARSTAT:LIVE" : "CARSTAT:SIM");
+        var s3 = apsOk ? "APS:LIVE" : "APS:WAIT";
+        var s4 = mediaOwned ? "DIM:ACTIVE" : (dimConnected ? "DIM:BOUND" : "DIM:SIM");
         return s1 + " \u2022 " + s2 + " \u2022 " + s3 + " \u2022 " + s4;
     }
 
     function probeLabel() {
-        if (probeState === 1) return "Dumping SHCORE\u2026";
+        if (probeState === 1) return "Dumping SHCORE+APS\u2026";
         if (probeState === 2) return "USB Saved (#" + probeSnapCnt + ")";
         if (probeState === 3) return "Saved Local (#" + probeSnapCnt + ")";
-        return "Dump SHCORE -> USB";
-    }
-
-    function vcmExpLabel() {
-        if (vcmExpState === 1) return "Running Multi-Packet VCM DoIP Check\u2026";
-        if (vcmExpState === 2) return "VCM Breakthrough: UDS 0x62 LIVE! (Saved USB)";
-        if (vcmExpState === 3) return "VCM Trace Saved -> vcm_experiment.txt";
-        if (vcmExpState === 4) return "Refused: Shift to Park (P) First!";
-        if (vcmExpState === 5) return "VCM Check Error (See vcm_experiment.txt)";
-        return "Run Parked VCM Multi-Packet DoIP Check -> USB";
+        return "Dump SHCORE+APS -> USB";
     }
 
     function clampW(pct, maxW) {
@@ -200,9 +232,9 @@ Item {
         }
         Column {
             anchors.left: logo.right; anchors.leftMargin: 18; anchors.verticalCenter: parent.verticalCenter
-            Text { text: "DIM Link v0.2.2"; color: "#ffffff"; font.pixelSize: 38; font.bold: true }
+            Text { text: "DIM Link v0.2.3"; color: "#ffffff"; font.pixelSize: 38; font.bold: true }
             Text {
-                text: root.fmtRpm() + "  \u2022  " + root.fmtTorque() + "  \u2022  " + (root.isSet(root.coolantC) ? ("Clt " + root.coolantC + "\u00b0C") : root.fmtSpeed()) + "  \u2022  DTE " + root.fmtRange()
+                text: (root.isSet(root.powerHp) ? (root.powerHp + " HP") : root.fmtRpm()) + "  \u2022  " + (root.isSet(root.torqueNm) ? (root.torqueNm + " Nm") : "-- Nm") + "  \u2022  " + root.fmtSpeed() + "  \u2022  DTE " + (root.isSet(root.rangeKm) ? (root.rangeKm + " km") : "--")
                 color: "#34d0eb"; font.pixelSize: 22
             }
         }
@@ -219,7 +251,7 @@ Item {
             id: flick
             anchors.fill: parent
             contentWidth: width
-            contentHeight: col.height + 28
+            contentHeight: col.height + 24
             boundsBehavior: Flickable.StopAtBounds
             flickableDirection: Flickable.VerticalFlick
 
@@ -234,7 +266,7 @@ Item {
                     width: col.width; spacing: 12
                     Column {
                         width: root.full ? col.width : (col.width - 196)
-                        Text { objectName: "pageTitleText"; text: root.pageTitle(); color: "#f5b324"; font.pixelSize: 27; font.bold: true }
+                        Text { objectName: "pageTitleText"; text: root.pageTitle(); color: "#f5b324"; font.pixelSize: 26; font.bold: true }
                         Text { objectName: "linkSummaryText"; text: root.linkSummary(); color: root.shcoreOk === 1 ? "#4ade80" : "#93a3b8"; font.pixelSize: 17 }
                     }
                     Button {
@@ -247,40 +279,41 @@ Item {
                     }
                 }
 
-                // Hero Card 1: Live 66 Hz SHCORE Powertrain (RPM + Crank Torque + Gear/Shaft)
+                // Hero Card 1: 66 Hz SHCORE Power (HP/kW), Crank Torque, RPM & T8 Propulsion Mode
                 Rectangle {
                     width: col.width; height: 136; radius: 12; color: "#111b28"
                     Column {
                         x: 18; y: 8; width: parent.width - 36; spacing: 5
                         Row {
-                            width: parent.width; spacing: 20
+                            width: parent.width; spacing: 16
                             Column {
-                                width: Math.floor(parent.width * 0.48)
-                                Text { text: "ENGINE SPEED (SHCORE 66 Hz)"; color: "#8ca0b8"; font.pixelSize: 17; font.bold: true }
+                                width: Math.floor(parent.width * 0.43)
+                                Text { text: "ENGINE SPEED & T8 MODE (66 Hz)"; color: "#8ca0b8"; font.pixelSize: 17; font.bold: true }
                                 Text {
                                     objectName: "rpmValueText"
                                     text: root.fmtRpm()
                                     color: root.rpm > 5400 ? "#ff4d2e" : "#ffffff"
-                                    font.pixelSize: 35; font.bold: true
+                                    font.pixelSize: 34; font.bold: true
                                 }
                                 Text {
-                                    objectName: "gearDriveText"
-                                    text: root.fmtGearDrive() + "  |  Shaft: " + (root.isSet(root.shaftRaw) ? root.shaftRaw : "--")
-                                    color: "#9fb0c4"; font.pixelSize: 17
+                                    objectName: "t8ModeText"
+                                    text: root.fmtT8Mode()
+                                    color: root.t8ModeColor(); font.pixelSize: 16; font.bold: true
                                 }
                             }
                             Column {
-                                width: Math.floor(parent.width * 0.48)
-                                Text { text: "CRANK TORQUE & SESSION PEAK"; color: "#34d0eb"; font.pixelSize: 17; font.bold: true }
+                                width: Math.floor(parent.width * 0.54)
+                                Text { text: "MECHANICAL POWER & CRANK TORQUE"; color: "#34d0eb"; font.pixelSize: 17; font.bold: true }
                                 Text {
-                                    objectName: "torqueValueText"
-                                    text: root.fmtTorque()
-                                    color: root.torqueNm > 260 ? "#f5b324" : "#ffffff"
-                                    font.pixelSize: 35; font.bold: true
+                                    objectName: "powerTorqueText"
+                                    text: root.fmtPowerTorque()
+                                    color: root.powerHp > 240 ? "#f5b324" : "#ffffff"
+                                    font.pixelSize: 30; font.bold: true
                                 }
                                 Text {
-                                    text: "Peak: " + root.peakTorqueNm + " Nm  |  Accel: " + root.fmtSignedG()
-                                    color: "#9fb0c4"; font.pixelSize: 17
+                                    objectName: "peakPowerText"
+                                    text: root.fmtPeakPower()
+                                    color: "#9fb0c4"; font.pixelSize: 16
                                 }
                             }
                         }
@@ -288,44 +321,47 @@ Item {
                             width: parent.width; height: 12; radius: 5; color: "#080d14"
                             Rectangle {
                                 height: parent.height; radius: 5
-                                width: root.clampW(root.isSet(root.rpm) ? (root.rpm / 6500.0) : 0.04, parent.width)
+                                width: root.clampW(root.isSet(root.powerHp) && root.powerHp > 0 ? (root.powerHp / 320.0) : (root.isSet(root.rpm) ? (root.rpm / 6500.0) : 0.04), parent.width)
                                 color: root.rpm > 5200 ? "#ff4d2e" : "#f5b324"
                             }
                         }
                     }
                 }
 
-                // Hero Card 2: Live QtVictoriaIF Speed, Heading, Range DTE & Fuel
+                // Hero Card 2: Performance — Speed, Auto-Armed 0-100 Stopwatch & 2-Axis G-Meter
                 Rectangle {
-                    width: col.width; height: 132; radius: 12; color: "#111b28"
+                    width: col.width; height: 136; radius: 12; color: "#111b28"
                     Column {
                         x: 18; y: 8; width: parent.width - 36; spacing: 5
                         Row {
-                            width: parent.width; spacing: 20
+                            width: parent.width; spacing: 16
                             Column {
-                                width: Math.floor(parent.width * 0.48)
-                                Text { text: "SPEED & HEADING (CARSTAT)"; color: "#38bdf8"; font.pixelSize: 17; font.bold: true }
+                                width: Math.floor(parent.width * 0.43)
+                                Text { text: "SPEED & COMPASS (CARSTAT)"; color: "#38bdf8"; font.pixelSize: 17; font.bold: true }
                                 Text {
                                     objectName: "speedValueText"
                                     text: root.fmtSpeed()
                                     color: "#ffffff"; font.pixelSize: 34; font.bold: true
                                 }
                                 Text {
-                                    text: "Heading: " + root.fmtHeading() + "  |  Avg: " + (root.isSet(root.speedAvgKmh) ? (root.speedAvgKmh + " km/h") : "--")
-                                    color: "#9fb0c4"; font.pixelSize: 17
+                                    objectName: "topHeadingText"
+                                    text: "Top: " + root.topSpeedKmh + " km/h  |  Hdg: " + root.fmtHeading()
+                                    color: "#9fb0c4"; font.pixelSize: 16
                                 }
                             }
                             Column {
-                                width: Math.floor(parent.width * 0.48)
-                                Text { text: "RANGE TO EMPTY & FUEL"; color: "#f5b324"; font.pixelSize: 17; font.bold: true }
+                                width: Math.floor(parent.width * 0.54)
+                                Text { text: "AUTO 0-100 STOPWATCH & 2-AXIS G"; color: "#4ade80"; font.pixelSize: 17; font.bold: true }
                                 Text {
-                                    objectName: "rangeValueText"
-                                    text: root.fmtRange()
-                                    color: "#ffffff"; font.pixelSize: 34; font.bold: true
+                                    objectName: "z100ValueText"
+                                    text: root.fmtZ100()
+                                    color: root.z100State === 1 || root.bestZ100Ms > 0 ? "#4ade80" : "#ffffff"
+                                    font.pixelSize: 31; font.bold: true
                                 }
                                 Text {
-                                    text: "FuelRaw: " + (root.isSet(root.fuelNowRaw) ? root.fuelNowRaw : "--") + "  |  Clim: " + (root.isSet(root.climateRaw) ? root.climateRaw : "--")
-                                    color: "#9fb0c4"; font.pixelSize: 17
+                                    objectName: "gMeterText"
+                                    text: root.fmtGMeter()
+                                    color: "#9fb0c4"; font.pixelSize: 16
                                 }
                             }
                         }
@@ -333,61 +369,68 @@ Item {
                             width: parent.width; height: 11; radius: 5; color: "#080d14"
                             Rectangle {
                                 height: parent.height; radius: 5
-                                width: root.clampW(root.isSet(root.rangeKm) ? (root.rangeKm / 700.0) : 0.04, parent.width)
+                                width: root.clampW(root.isSet(root.speedKmh) ? (root.speedKmh / 180.0) : 0.04, parent.width)
                                 color: "#38bdf8"
                             }
                         }
                     }
                 }
 
-                // Hero Card 3: Live Raw-0x8001 VCM DoIP UDS 0x22 (Coolant, Oil, Boost, HV SoC, 12V, DIM Odo)
+                // Hero Card 3: Range DTE, Precision GNSS Trip, APS Fuel Tank, Doors & Cabin
                 Rectangle {
-                    width: col.width; height: 116; radius: 12; color: "#121f2c"
-                    border.width: root.rawDoipState === 2 ? 2 : 0
-                    border.color: "#4ade80"
+                    width: col.width; height: 126; radius: 12; color: "#121f2c"
                     Column {
                         x: 18; y: 8; width: parent.width - 36; spacing: 4
                         Row {
-                            width: parent.width; spacing: 20
+                            width: parent.width; spacing: 16
                             Column {
-                                width: Math.floor(parent.width * 0.49)
-                                Text { text: "COOLANT & OIL TEMP (UDS 0x22)"; color: "#4ade80"; font.pixelSize: 17; font.bold: true }
+                                width: Math.floor(parent.width * 0.48)
+                                Text { text: "RANGE DTE & GNSS TRIP"; color: "#f5b324"; font.pixelSize: 17; font.bold: true }
                                 Text {
-                                    objectName: "tempsValueText"
-                                    text: root.fmtExtTemps()
+                                    objectName: "rangeTripText"
+                                    text: root.fmtRangeTrip()
                                     color: "#ffffff"; font.pixelSize: 28; font.bold: true
                                 }
                                 Text {
-                                    objectName: "odo12vText"
-                                    text: root.fmt12vAndOdo()
+                                    objectName: "fuelTankText"
+                                    text: root.fmtFuelTank()
                                     color: "#9fb0c4"; font.pixelSize: 16
                                 }
                             }
                             Column {
-                                width: Math.floor(parent.width * 0.48)
-                                Text { text: "BOOST & T8 HV BATTERY"; color: "#a78bfa"; font.pixelSize: 17; font.bold: true }
+                                width: Math.floor(parent.width * 0.49)
+                                Text { text: "CABIN, DOORS & APS CHASSIS"; color: "#a78bfa"; font.pixelSize: 17; font.bold: true }
                                 Text {
-                                    objectName: "boostHvValueText"
-                                    text: root.fmtHvAndBoost()
-                                    color: "#ffffff"; font.pixelSize: 28; font.bold: true
+                                    objectName: "cabinDoorsText"
+                                    text: root.fmtCabinDoors()
+                                    color: root.openDoorsCnt > 0 ? "#ff4d2e" : "#ffffff"
+                                    font.pixelSize: 28; font.bold: true
                                 }
                                 Text {
-                                    objectName: "doipStatusText"
-                                    text: root.doipStatusLine()
-                                    color: root.rawDoipState === 2 ? "#4ade80" : "#9fb0c4"; font.pixelSize: 16
+                                    objectName: "climateTyreText"
+                                    text: root.fmtClimateTyre()
+                                    color: "#9fb0c4"; font.pixelSize: 16
                                 }
+                            }
+                        }
+                        Rectangle {
+                            width: parent.width; height: 10; radius: 5; color: "#080d14"
+                            Rectangle {
+                                height: parent.height; radius: 5
+                                width: root.clampW(root.isSet(root.rangeKm) ? (root.rangeKm / 700.0) : 0.04, parent.width)
+                                color: "#a78bfa"
                             }
                         }
                     }
                 }
 
-                // Primary Action Row: Cycle DIM+IHU Page + Toggle Media Focus
+                // Row 1: Cycle DIM+IHU Page + Toggle Media Focus
                 Row {
                     width: col.width; spacing: 12
                     Button {
                         objectName: "pageBtn"
                         width: Math.floor((col.width - 12) * 0.5)
-                        height: 62
+                        height: 60
                         label: "Next Page (" + (root.page + 1) + "/4)"
                         base: "#f5b324"
                         textColor: "#0a1018"
@@ -396,41 +439,41 @@ Item {
                     Button {
                         objectName: "mediaBtn"
                         width: Math.floor((col.width - 12) * 0.5)
-                        height: 62
+                        height: 60
                         label: root.mediaOwned ? "DIM Media Focus: ACTIVE" : (root.mediaFocus ? "DIM Media Focus: ON" : "Media Focus: OFF (Radio)")
                         base: root.mediaOwned ? "#195c4b" : (root.mediaFocus ? "#1f4959" : "#222c38")
                         onTapped: root.wantsMedia()
                     }
                 }
 
-                // Secondary Row: Tear-Free Center Cluster Multi-Gauge (DTD1:) + Strict Live / Force Demo
+                // Row 2: Tear-Free 12.3" DIM Center HUD + Reset Peaks, Trip & 0-100
                 Row {
                     width: col.width; spacing: 12
                     Button {
                         objectName: "hudBtn"
                         width: Math.floor((col.width - 12) * 0.5)
-                        height: 60
+                        height: 58
                         label: root.dimHudOverlay ? (root.dimHudActive ? "DIM Center HUD: LIVE" : "DIM Center HUD: WAIT") : "DIM Center HUD: OFF"
                         base: root.dimHudOverlay ? "#0f5c78" : "#1c2838"
                         onTapped: root.wantsHud()
                     }
                     Button {
-                        objectName: "demoBtn"
+                        objectName: "resetBtn"
                         width: Math.floor((col.width - 12) * 0.5)
-                        height: 60
-                        label: root.demoMode ? "Source: Force Demo" : "Source: Strict Live"
-                        base: root.demoMode ? "#6e4715" : "#1c2838"
-                        onTapped: root.wantsDemo()
+                        height: 58
+                        label: "Reset Peaks, Trip & 0-100"
+                        base: "#312952"
+                        onTapped: root.wantsReset()
                     }
                 }
 
-                // Tertiary Row: Drop CSV Snapshot + 4 KB SHCORE Memory & Signal Dump to USB
+                // Row 3: Log CSV Snapshot + Dump 4 KB SHCORE + APS to USB
                 Row {
                     width: col.width; spacing: 12
                     Button {
                         objectName: "markerBtn"
                         width: Math.floor((col.width - 12) * 0.5)
-                        height: 60
+                        height: 58
                         label: "Log Snapshot (#" + root.markerCnt + ")"
                         base: "#223246"
                         onTapped: root.wantsMarker()
@@ -438,7 +481,7 @@ Item {
                     Button {
                         objectName: "probeBtn"
                         width: Math.floor((col.width - 12) * 0.5)
-                        height: 60
+                        height: 58
                         enabled: root.probeState !== 1
                         label: root.probeLabel()
                         base: root.probeState === 2 ? "#1e6142" : "#2b3a4f"
@@ -446,23 +489,22 @@ Item {
                     }
                 }
 
-                // Quaternary Full-Width Row: Multi-Packet Parked VCM Raw-0x8001 DoIP Check
+                // Row 4: Full-Width Strict Live vs Force Demo Toggle
                 Button {
-                    objectName: "vcmExpBtn"
+                    objectName: "demoBtn"
                     width: col.width
-                    height: 64
-                    enabled: root.vcmExpState !== 1
-                    label: root.vcmExpLabel()
-                    base: root.vcmExpState === 2 ? "#156e40" : (root.vcmExpState === 3 ? "#3a2b58" : "#5c2b19")
-                    onTapped: if (root.vcmExpState !== 1) root.wantsVcmExp()
+                    height: 56
+                    label: root.demoMode ? "Source: Force Demo (Tap for Strict Live)" : "Source: Strict Live (Zero-Dongle 66 Hz SHCORE + GNSS + APS)"
+                    base: root.demoMode ? "#6e4715" : "#182636"
+                    onTapped: root.wantsDemo()
                 }
 
                 Text {
                     width: col.width
                     color: "#7f90a4"
-                    font.pixelSize: 16
+                    font.pixelSize: 15
                     wrapMode: Text.WordWrap
-                    text: "Multi-Packet Raw-0x8001 DoIP: reads past VCM's 4ms 0x8002 ACK across ECM/TCM/BECM/DIM & SAs 0x0E80/0x0E81/0x0E00/0x1201 -> vcm_experiment.txt."
+                    text: "100% internal IHU 3.2: 66 Hz SHCORE Power/Torque/RPM, T8 Mode, Auto 0-100, 2-Axis G, GNSS Trip & APS."
                 }
             }
         }

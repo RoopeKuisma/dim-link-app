@@ -16,7 +16,7 @@ CFLAGS   := --target=thumbv7-pc-windows-msvc -mcpu=cortex-a15 -mthumb -mfpu=vfpv
   -fno-stack-protector -mno-stack-arg-probe -fshort-wchar -Wall -Wno-unused-function \
   -I$(SDK)/include -Idevice -Ihost
 
-OBJ     := $(addprefix build/,host.o dim_bridge.o dim_plane.o vcm_exp.o rt64.o crt0.o ihulib.o entry.o)
+OBJ     := $(addprefix build/,host.o dim_bridge.o dim_plane.o rt64.o crt0.o ihulib.o entry.o)
 QTLIB   := build/lib/libihu_qt.a build/lib/Qt5Core.lib build/lib/Qt5Gui.lib build/lib/Qt5Quick.lib
 BASELIB := $(SDK)/lib/libihu_coredll.a $(SDK)/lib/coredll.lib
 
@@ -34,13 +34,10 @@ build/lib/libihu_qt.a: host/qt.imports | build
 build/host.o: host/host.cpp host/qt51.h device/dim_bridge.h $(SDK)/lib/coredll.lib | build
 	$(CXX) $(CFLAGS) -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -c $< -o $@
 
-build/dim_bridge.o: device/dim_bridge.c device/dim_bridge.h device/dim_plane.h device/vcm_exp.h $(SDK)/lib/coredll.lib | build
+build/dim_bridge.o: device/dim_bridge.c device/dim_bridge.h device/dim_plane.h $(SDK)/lib/coredll.lib | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/dim_plane.o: device/dim_plane.c device/dim_plane.h device/dim_bridge.h $(SDK)/lib/coredll.lib | build
-	$(CC) $(CFLAGS) -c $< -o $@
-
-build/vcm_exp.o: device/vcm_exp.c device/vcm_exp.h device/dim_bridge.h $(SDK)/lib/coredll.lib | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/rt64.o: host/rt64.c | build

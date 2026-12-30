@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Headless Unicorn ARMv7 Cortex-A15 full-system verification for DIM Link v0.2.2.
+"""Headless Unicorn ARMv7 Cortex-A15 full-system verification for DIM Link v0.2.3.
 
-Verifies BOTH real-world VCM multi-packet TCP scenarios on real ARMv7 machine code:
-  1. Multi-Packet Breakthrough Mode (`deliver_uds_62=True`):
-     `VCM` sends 13B `0x8002` Positive Routing ACK in `recv()` #1, followed by a
-     SECOND TCP packet (`0x8001` UDS `0x62`) in `recv()` #2 across ECM (`0x1630`),
-     TCM (`0x1632`), BECM (`0x1635`), and DIM (`0x1801`), verifying socket reuse,
-     multi-packet framing, and all decoded telemetry properties!
-  2. ACK-Only + Reaper Mode (`deliver_uds_62=False`):
-     `VCM` sends 13B `0x8002` ACK followed by `TCP FIN`, verifying Test 5's 5 ms
-     `0x0008` Alive-Check keepalive fallback and polite zero-churn backoff!
+Verifies the real compiled ARMv7 WinCE binary end-to-end without external hardware:
+  1. Zero network/socket imports (`ws2.dll` / `iphlpapi.dll` completely absent).
+  2. 66 Hz SHCORE `0xE80AF380` decoding + mechanical crankshaft Power (`HP` & `kW`)
+     and T8 Twin-Engine propulsion mode classification.
+  3. `QVICIFCarStat` speed/heading progression (`0 -> 52 -> 105 km/h` with yaw rate),
+     verifying auto-armed `0-100 km/h` stopwatch, Top Speed, Longitudinal G & Lateral G.
+  4. `QVICIFLocation` GNSS milli-arcsecond fix integration (`~250 m` north step).
+  5. `AppSettingLib.dll` (`APS_SharedMemoryCarConfigGetter` + `APS_UserDataSetting`)
+     read-only shared-memory getters (`70 L` tank, `21.5 C` driver temp, `250 kPa` tyres).
+  6. Non-recursive `QIVIBuiltInDIM` menu + `SoundArea` BMP card, steering-wheel media keys,
+     USB `dim_probe.txt` + `markers.csv` export, and 1-tap `wantsReset` clearing peaks/trip/0-100!
 """
 import ctypes as C
 import importlib.util
@@ -45,22 +47,9 @@ spec.loader.exec_module(TS)
 
 SH_CODE_17 = bytes.fromhex("4484118046840c65458418450c605b2011")
 
-UDS_ANSWERS = {
-    (0x1630, 0xF405): bytes([128]),                 # 128 - 40 = 88 C Coolant
-    (0x1630, 0xF40B): bytes([186]),                 # 186 - 101 = +0.85 bar Boost
-    (0x1630, 0x033E): struct.pack(">H", 23910),     # ~+0.85 bar Volvo Boost
-    (0x1630, 0xD9DC): struct.pack(">H", 3691),      # (3691 - 2731)/10 = 96 C Oil
-    (0x1630, 0xF45B): bytes([200]),                 # 200*1000/255 = 784 (78.4% HV SoC)
-    (0x1630, 0xF442): struct.pack(">H", 14250),     # 14,250 mV (14.25 V)
-    (0x1632, 0xDA85): bytes([0x00, 0x03]),          # Gear 3
-    (0x1635, 0x4801): struct.pack(">H", 39200),     # 39200 / 50 = 784 (78.4% BECM SoC)
-    (0x1801, 0xDD01): bytes([0x02, 0x43, 0x06]),    # 148,230 km DIM Odometer
-}
-
 
 class FullCarTileSim(TS.TileSim):
-    def __init__(self, o, deliver_uds_62=True):
-        self.deliver_uds_62 = deliver_uds_62
+    def __init__(self, o):
         self.dim_items = {}
         self.set_num_calls = 0
         self.in_get_items = False
@@ -68,10 +57,10 @@ class FullCarTileSim(TS.TileSim):
         self.now_playing = None
         self.event_filter_obj = 0
         self.carstat_cb = 0
+        self.carsig_cb = 0
+        self.loc_cb = 0
         self.aud_cb = 0
-        self.socks = {}
-        self.next_sock = 100
-        self.alive_0008_sent = 0
+        self.aps_dtor_calls = 0
         self.pmem_pages = {}
         super().__init__(o)
         self.eglCreateWindowSurface = lambda *a: 1
@@ -79,6 +68,11 @@ class FullCarTileSim(TS.TileSim):
         self.WaitForSingleObject = lambda *a: 0
         self.AddVectoredExceptionHandler = lambda *a: 1
         self.CeSetThreadPriority = lambda *a: 1
+
+        # Verify zero socket/DoIP DLL imports in v0.2.3
+        imported_dlls = {dl for dl, _ in self.stubs}
+        assert "ws2.dll" not in imported_dlls, f"unexpected ws2.dll import in {imported_dlls}"
+        assert "iphlpapi.dll" not in imported_dlls, f"unexpected iphlpapi.dll import in {imported_dlls}"
 
         p_words = bytearray(0x1000)
         struct.pack_into("<II", p_words, 0x0B20, 0xE63A0000, 0x00002000)
@@ -88,10 +82,10 @@ class FullCarTileSim(TS.TileSim):
         msg = bytearray(0x28)
         struct.pack_into("<I", msg, 0, 0x23)
         msg[4:7] = b"\x30\x00\x0F"
-        struct.pack_into("<H", msg, 4 + 5, 1700)      # 850 RPM
-        struct.pack_into("<H", msg, 4 + 0x0C, 0x4000) # 0 shaft speed (parked)
-        struct.pack_into("<H", msg, 4 + 0x0E, 2055)   # +32 Nm
-        msg[4 + 0x13] = 0                             # Park / Neutral
+        struct.pack_into("<H", msg, 4 + 5, 6000)             # 3000 RPM
+        struct.pack_into("<H", msg, 4 + 0x0C, 0x4000 + 1820) # +1820 shaft speed
+        struct.pack_into("<H", msg, 4 + 0x0E, 2047 + 60)     # +240 Nm -> 103 HP / 75.4 kW!
+        msg[4 + 0x13] = 1                                    # Drive (D)
         p_vals[0x0380:0x0380 + 0x28] = msg
 
         for phys, raw in ((0xE8080000, p_words), (0xE809C000, p_code), (0xE80AF000, p_vals)):
@@ -100,24 +94,24 @@ class FullCarTileSim(TS.TileSim):
             self.pmem_pages[phys] = guest_p
 
     def find(self, dll, name):
-        if dll == "ws2.dll":
-            return getattr(self, "ws_" + name, None)
-        if dll == "iphlpapi.dll":
-            return getattr(self, "iph_" + name, None)
         if dll == "qtvictoriaif.dll":
             short = name.split("@@")[0].lstrip("?")
             return getattr(self, "vic_" + short.replace("@", "_"), None)
+        if dll == "appsettinglib.dll":
+            if name.startswith("??0"):
+                return lambda this, *_: this
+            if name.startswith("??1"):
+                def _dtor(*_):
+                    self.aps_dtor_calls += 1
+                    return 0
+                return _dtor
+            short = name.split("@@")[0].lstrip("?")
+            return getattr(self, "aps_" + short.replace("@", "_"), None)
         if dll == "coredll.dll" and name.startswith("waveOut"):
             return getattr(self, "wav_" + name, None)
         if dll == "coredll.dll" and name in ("LoadKernelLibrary", "KernelLibIoControl", "ReadProcessMemory"):
             return getattr(self, "pm_" + name, None)
         return super().find(dll, name)
-
-    def iph_GetTcpTable(self, buf_ptr, sz_ptr, order, *_):
-        self.w32(buf_ptr, 1)
-        row = struct.pack("<IIIII", 5, 0x012212C6, 0x00C0, 0x012012C6, 0x5834)
-        self.wr(buf_ptr + 4, row)
-        return 0
 
     def pm_LoadKernelLibrary(self, name, *_):
         return 0x7701 if "physicalmemory" in self.wstr(name).lower() else 0
@@ -145,14 +139,24 @@ class FullCarTileSim(TS.TileSim):
     def wav_waveOutReset(self, *_): return 0
     def wav_waveOutClose(self, *_): return 0
 
+    # QtVictoriaIF: CarStat + CarSignal + Location + Media
     def vic_GetInstance_QVICIFCarStat(self, *_): return 0x9100
     def vic_Initialize_QVICIFCarStat(self, *_): return 0
     def vic_AddEventCallback_QVICIFCarStat(self, this, cb, *_): self.carstat_cb = cb; return 1
     def vic_DeleteEventCallback_QVICIFCarStat(self, *_): self.carstat_cb = 0; return 1
+    def vic_RequestNotificationSetCarStat(self, *_): return 0
     def vic_RequestNotificationSetCarStat_QVICIFCarStat(self, *_): return 0
 
     def vic_GetInstance_QVICIFCarSignal(self, *_): return 0x9200
     def vic_Initialize_QVICIFCarSignal(self, *_): return 0
+    def vic_AddEventCallback_QVICIFCarSignal(self, this, cb, *_): self.carsig_cb = cb; return 1
+    def vic_DeleteEventCallback_QVICIFCarSignal(self, *_): self.carsig_cb = 0; return 1
+    def vic_RequestPowerModeStatus_QVICIFCarSignal(self, *_):
+        if self.carsig_cb:
+            vtbl = self.r32(self.carsig_cb)
+            pm_fn = self.r32(vtbl + 4 * 3)
+            self.todo.append((pm_fn, self.carsig_cb, 6, 0, 0))
+        return 0
     def vic_GetInfo_QVICIFCarSignal(self, this, out_ptr, *_):
         raw = struct.pack("<iBBBBBBBBiiiiiii", 1, 12, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 62, 57, 74, 524)
         self.wr(out_ptr, raw)
@@ -161,6 +165,12 @@ class FullCarTileSim(TS.TileSim):
         raw = struct.pack("<5B4BBHBB", 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 215, 1, 0)
         self.wr(out_ptr, raw)
         return out_ptr
+
+    def vic_GetInstance_QVICIFLocation(self, *_): return 0x9500
+    def vic_Initialize_QVICIFLocation(self, *_): return 0
+    def vic_SetOnEventCallback_QVICIFLocation(self, this, cb, *_): self.loc_cb = cb; return 1
+    def vic_SetOffEventCallback_QVICIFLocation(self, *_): self.loc_cb = 0; return 1
+    def vic_RequestGNSSData_QVICIFLocation(self, *_): return 1
 
     def vic_GetInstance_QVICIFResourceStat(self, *_): return 0x9300
     def vic_GetInstance_QVICIFMedia(self, *_): return 0x9400
@@ -174,6 +184,14 @@ class FullCarTileSim(TS.TileSim):
         return 1
     def vic_ReleaseAudioOutputEntertainment_QVICIFResourceStat(self, *_): return 1
     def vic_ReportStoppedOutEntertainment_QVICIFResourceStat(self, *_): return 1
+
+    # AppSettingLib: APS_SharedMemoryCarConfigGetter + APS_UserDataSetting
+    def aps_GetFuelTankVolume_APS_SharedMemoryCarConfigGetter(self, *_): return 70
+    def aps_GetPolestarLevel_APS_SharedMemoryCarConfigGetter(self, *_): return 1
+    def aps_GetTempDriver_APS_UserDataSetting(self, *_): return 215
+    def aps_GetCurrentFuelConsumption_APS_UserDataSetting(self, *_): return 58
+    def aps_GetAvgFuelConsumption_APS_UserDataSetting(self, *_): return 64
+    def aps_GetTirePressure_APS_UserDataSetting(self, this, wheel_idx, *_): return 100  # 250 kPa
 
     def q_installEventFilter_QObject(self, watched, filt, *_): self.event_filter_obj = filt; return 0
     def q_type_QEvent(self, ev, *_): return self.r32(ev)
@@ -228,90 +246,8 @@ class FullCarTileSim(TS.TileSim):
         self.now_playing = tuple(self.string(x) for x in (s0, s1, s2, s3, s4))
         return 0
 
-    def ws_WSAStartup(self, *_): return 0
-    def ws_WSACleanup(self, *_): return 0
-    def ws_WSAGetLastError(self, *_): return 0
-    def ws_htons(self, p, *_): return ((p & 0xFF) << 8) | ((p >> 8) & 0xFF)
-    def ws_inet_addr(self, cp, *_):
-        parts = [int(x) for x in self.cstr(cp).decode().split(".")]
-        return struct.unpack("<I", bytes(parts))[0]
-    def ws_socket(self, af, stype, proto, *_):
-        self.next_sock += 1
-        self.socks[self.next_sock] = {"type": stype, "ok": False, "ip": "", "port": 0, "rx": [], "closed_by_vcm": False}
-        return self.next_sock
-    def ws_WSAIoctl(self, *_): return 0
-    def ws_ioctlsocket(self, *_): return 0
-    def ws_getsockopt(self, s, lvl, opt, val_ptr, len_ptr, *_):
-        self.w32(val_ptr, 0 if self.socks[s]["ok"] else 10061)
-        return 0
-    def ws_shutdown(self, *_): return 0
-    def ws_closesocket(self, s, *_): self.socks.pop(s, None); return 0
-    def ws_bind(self, s, addr, *_): return 0
-    def ws_connect(self, s, addr, *_):
-        _, port_be, ip_le = struct.unpack("<HHI", self.rd(addr, 8))
-        port = ((port_be & 0xFF) << 8) | (port_be >> 8)
-        ip = ".".join(str(b) for b in struct.pack("<I", ip_le))
-        st = self.socks[s]
-        st["ip"], st["port"] = ip, port
-        st["ok"] = (ip == "198.18.24.1" and port == 50000) or (ip == "198.18.32.1" and port == 13400)
-        return 0 if st["ok"] else -1
-    def ws_send(self, s, buf, n, *_):
-        st = self.socks[s]
-        pkt = bytes(self.rd(buf, n))
-        if st["ip"] == "198.18.32.1" and st["port"] == 13400 and st["type"] == 1:
-            ptype = struct.unpack(">H", pkt[2:4])[0]
-            if ptype == 0x0008:
-                self.alive_0008_sent += 1
-            elif ptype == 0x8001 and len(pkt) >= 15 and pkt[12] == 0x22:
-                sa_b, ta_b = pkt[8:10], pkt[10:12]
-                ta = struct.unpack(">H", pkt[10:12])[0]
-                did = struct.unpack(">H", pkt[13:15])[0]
-                # Packet #1: Exact 13B 0x8002 Positive Routing ACK from real car log!
-                ack_8002 = b"\x02\xFD\x80\x02\x00\x00\x00\x05" + ta_b + sa_b + b"\x00"
-                st["rx"].append(ack_8002)
-                if self.deliver_uds_62:
-                    val = UDS_ANSWERS.get((ta, did))
-                    if val is not None:
-                        uds_pay = ta_b + sa_b + b"\x62" + pkt[13:15] + val
-                    else:
-                        uds_pay = ta_b + sa_b + b"\x7F\x22\x31"
-                    # Packet #2: Separate TCP chunk with 0x8001 UDS response!
-                    st["rx"].append(b"\x02\xFD\x80\x01" + struct.pack(">I", len(uds_pay)) + uds_pay)
-                else:
-                    st["closed_by_vcm"] = True
-        return n
-    def ws_select(self, nfds, rfds, wfds, efds, tv, *_):
-        if wfds and self.r32(wfds) == 1:
-            s = self.r32(wfds + 4)
-            ok = self.socks.get(s, {}).get("ok", False)
-            self.w32(wfds, 1 if ok else 0)
-            if efds: self.w32(efds, 0 if ok else 1)
-            return 1 if ok else 0
-        if rfds and self.r32(rfds) == 1:
-            s = self.r32(rfds + 4)
-            st = self.socks.get(s, {})
-            ready = bool(st.get("rx")) or st.get("closed_by_vcm", False)
-            self.w32(rfds, 1 if ready else 0)
-            return 1 if ready else 0
-        return 0
-    def ws_recv(self, s, buf, max_n, *_):
-        st = self.socks[s]
-        if st["rx"]:
-            pkt = st["rx"].pop(0)[:max_n]
-            self.wr(buf, pkt)
-            return len(pkt)
-        if st["closed_by_vcm"]:
-            return 0
-        return -1
-    def ws_recvfrom(self, s, buf, max_n, *_):
-        q = self.socks[s]["rx"]
-        if not q: return -1
-        pkt = q.pop(0)[:max_n]
-        self.wr(buf, pkt)
-        return len(pkt)
 
-
-def run_pass(deliver_uds_62: bool):
+def main():
     pkg_src = Path(__file__).resolve().parent / "build/pkg"
     tmp = Path(tempfile.mkdtemp(prefix="dimlink_sim_"))
     try:
@@ -329,10 +265,10 @@ def run_pass(deliver_uds_62: bool):
             exe = str(pkg_dst / "dimlink.exe")
             id = 0xD6
             tap, drag, hold, shot = [], [], [], []
-            state = [(0.10, 2), (0.25, 3), (0.55, 4)]
-            signal = [(0.80, "wantsVcmExp"), (1.65, "wantsMarker")]
+            state = [(0.10, 2), (0.25, 3), (0.50, 4)]
+            signal = [(1.45, "wantsProbe"), (1.65, "wantsMarker"), (1.95, "wantsReset")]
             without = ["graphicslib.dll"]
-            exit_after = 2.20
+            exit_after = 3.00
             root = tmp
             sdk = IHU_DUMP / "sdk"
             cpu = "a15"
@@ -340,33 +276,56 @@ def run_pass(deliver_uds_62: bool):
             screen = (768, 1024)
             args = '0x00000004 0x000000d6 "" "" 0:3:1:0:0x0a:2'
 
-        sim = FullCarTileSim(Opts, deliver_uds_62=deliver_uds_62)
+        sim = FullCarTileSim(Opts)
 
-        def fire_car_and_dim_events():
-            vtbl = sim.r32(sim.carstat_cb)
-            moved_fn = sim.r32(vtbl + 4 * 3)
-            sim.todo.append((moved_fn, sim.carstat_cb, 0, 0, (0 << 16) | 1825))
-
-            def start_get(): sim.in_get_items = True
-            def end_get(): sim.in_get_items = False
-            sim.todo.append(start_get)
-            sim.emit("notifyGetAppItemInfo", 0, 7)
-            sim.todo.append(end_get)
-
-            ev_mem = sim.alloc(16)
-            struct.pack_into("<III", sim.buf, ev_mem, 6, 0x01000083, 0)
-            ef_fn = sim.r32(sim.r32(sim.event_filter_obj) + 4 * 5)
-            sim.todo.append((ef_fn, sim.event_filter_obj, sim.view, ev_mem, 0))
-
-            sim.emit("notifySelectAppItem", 6)
-
+        stage = [0]
+        pre_reset_props = {}
         orig_qt_next = sim.qt_next
-        fired = [False]
+
+        def push_gps(lon_mas, lat_mas):
+            fix_fn = sim.r32(sim.r32(sim.loc_cb) + 4 * 1)
+            sim.todo.append((fix_fn, sim.loc_cb, lon_mas, lat_mas, 0))
+
+        def push_speed(spd_kmh, hdg_10):
+            moved_fn = sim.r32(sim.r32(sim.carstat_cb) + 4 * 3)
+            sim.todo.append((moved_fn, sim.carstat_cb, 0, 0, (spd_kmh << 16) | hdg_10))
+
         def wrapped_next(*a):
-            if not fired[0] and sim.now() >= 0.65:
-                fired[0] = True
-                fire_car_and_dim_events()
+            t = sim.now()
+            if stage[0] == 0 and t >= 0.55 and sim.carstat_cb and sim.loc_cb:
+                stage[0] = 1
+                # Standing start at 0 km/h (arms 0-100) + GNSS Fix #1
+                push_speed(0, 200)
+                push_gps(89_760_000, 216_600_000)
+            elif stage[0] == 1 and t >= 0.85:
+                stage[0] = 2
+                # Launch through 52 km/h with cornering yaw + GNSS Fix #2 (~250 m North)
+                push_speed(52, 230)
+                push_gps(89_760_000, 216_600_000 + 8100)
+            elif stage[0] == 2 and t >= 1.15:
+                stage[0] = 3
+                # Cross 100 km/h -> 105 km/h (completes 0-100 stopwatch!) + DIM interactions
+                push_speed(105, 260)
+
+                def start_get(): sim.in_get_items = True
+                def end_get(): sim.in_get_items = False
+                sim.todo.append(start_get)
+                sim.emit("notifyGetAppItemInfo", 0, 7)
+                sim.todo.append(end_get)
+
+                ev_mem = sim.alloc(16)
+                struct.pack_into("<III", sim.buf, ev_mem, 6, 0x01000083, 0)
+                ef_fn = sim.r32(sim.r32(sim.event_filter_obj) + 4 * 5)
+                sim.todo.append((ef_fn, sim.event_filter_obj, sim.view, ev_mem, 0))
+
+                sim.emit("notifySelectAppItem", 6)
+            elif stage[0] == 3 and t >= 1.85:
+                stage[0] = 4
+                pre_reset_props.update(sim.props)
+            elif stage[0] == 4 and t >= 2.15:
+                return 0  # Exit QGuiApplication::exec() cleanly to test dim_bridge_shutdown()!
             return orig_qt_next(*a)
+
         sim.qt_next = wrapped_next
 
         real_alloc = sim.alloc
@@ -380,40 +339,53 @@ def run_pass(deliver_uds_62: bool):
         rc = sim.run()
         assert rc == 0 and not sim.problems, f"rc={rc}, problems={sim.problems}"
         assert not sim.recursive_set_num
-        assert sim.props.get("rpm") == 850
+        assert sim.aps_dtor_calls == 2, f"expected 2 APS dtors on shutdown, got {sim.aps_dtor_calls}"
 
-        vcm_txt = (tmp / "UH0/dim-link/vcm_experiment.txt").read_text()
-        if deliver_uds_62:
-            assert sim.props.get("vcmExpState") == 2, f"got {sim.props.get('vcmExpState')}"
-            assert sim.props.get("rawDoipState") == 2, f"got {sim.props.get('rawDoipState')}"
-            assert sim.props.get("coolantC") == 88, f"got {sim.props.get('coolantC')}"
-            assert sim.props.get("oilTempC") == 96, f"got {sim.props.get('oilTempC')}"
-            assert sim.props.get("boostBarX100") == 85, f"got {sim.props.get('boostBarX100')}"
-            assert sim.props.get("hvSocX10") == 784, f"got {sim.props.get('hvSocX10')}"
-            assert sim.props.get("gear") == 3, f"got {sim.props.get('gear')}"
-            assert sim.props.get("batt12vMv") == 14250, f"got {sim.props.get('batt12vMv')}"
-            assert sim.props.get("dimOdoKm") == 148230, f"got {sim.props.get('dimOdoKm')}"
-            assert "[reused TCP, SA=0x0E80" in vcm_txt
-            assert "BREAKTHROUGH CONFIRMED" in vcm_txt
-        else:
-            assert sim.props.get("vcmExpState") == 3, f"got {sim.props.get('vcmExpState')}"
-            assert sim.props.get("rawDoipState") == 1, f"got {sim.props.get('rawDoipState')}"
-            assert "Test 5 — 5 ms DoIP 0x0008 Alive-Pulse Keepalive Check" in vcm_txt
-        return vcm_txt
+        # Verify pre-reset live telemetry & performance calculations
+        assert pre_reset_props.get("rpm") == 3000, f"got {pre_reset_props.get('rpm')}"
+        assert pre_reset_props.get("torqueNm") == 240, f"got {pre_reset_props.get('torqueNm')}"
+        assert pre_reset_props.get("powerHp") == 103, f"got {pre_reset_props.get('powerHp')}"
+        assert pre_reset_props.get("powerKwX10") == 754, f"got {pre_reset_props.get('powerKwX10')}"
+        assert pre_reset_props.get("t8Mode") == 5, f"got {pre_reset_props.get('t8Mode')}"
+        assert pre_reset_props.get("speedKmh") == 105, f"got {pre_reset_props.get('speedKmh')}"
+        assert pre_reset_props.get("topSpeedKmh") == 105, f"got {pre_reset_props.get('topSpeedKmh')}"
+        assert pre_reset_props.get("z100State") == 3, f"got {pre_reset_props.get('z100State')}"
+        assert pre_reset_props.get("bestZ100Ms", 0) > 200, f"got {pre_reset_props.get('bestZ100Ms')}"
+        assert pre_reset_props.get("accelMg", 0) > 500, f"got {pre_reset_props.get('accelMg')}"
+        assert pre_reset_props.get("latGMg", 0) > 100, f"got {pre_reset_props.get('latGMg')}"
+        assert 245 <= pre_reset_props.get("tripDistM", 0) <= 255, f"got {pre_reset_props.get('tripDistM')}"
+        assert pre_reset_props.get("gpsFixes") == 2, f"got {pre_reset_props.get('gpsFixes')}"
+        assert pre_reset_props.get("tankLiters") == 70, f"got {pre_reset_props.get('tankLiters')}"
+        assert pre_reset_props.get("polestarLv") == 1, f"got {pre_reset_props.get('polestarLv')}"
+        assert pre_reset_props.get("powerMode") == 6, f"got {pre_reset_props.get('powerMode')}"
+        assert pre_reset_props.get("driverTempRaw") == 215, f"got {pre_reset_props.get('driverTempRaw')}"
+        assert pre_reset_props.get("apsTyreKpa") == 250, f"got {pre_reset_props.get('apsTyreKpa')}"
+        assert pre_reset_props.get("openDoorsCnt") == 0, f"got {pre_reset_props.get('openDoorsCnt')}"
+        assert pre_reset_props.get("probeState") == 2, f"got {pre_reset_props.get('probeState')}"
+        assert len(sim.dim_items) == 8, f"got {sim.dim_items}"
+        assert sim.now_playing is not None and "v0.2.3" in sim.now_playing[3], f"got {sim.now_playing}"
+
+        # Verify wantsReset cleared best 0-100, peak G, and GNSS trip distance
+        assert sim.props.get("bestZ100Ms") == 0, f"reset failed: {sim.props.get('bestZ100Ms')}"
+        assert sim.props.get("tripDistM") == 0, f"reset failed: {sim.props.get('tripDistM')}"
+        assert sim.props.get("peakGMg") == 0, f"reset failed: {sim.props.get('peakGMg')}"
+
+        # Verify USB artifacts (and confirm zero GPS coordinates logged!)
+        probe_txt = (tmp / "UH0/dim-link/dim_probe.txt").read_text()
+        markers_csv = (tmp / "UH0/dim-link/markers.csv").read_text()
+        assert "PowerHP=103" in probe_txt and "TankLiters=70" in probe_txt
+        assert "TripMeters=250" in probe_txt and "T8Mode=TWIN AWD" in probe_txt
+        assert "89760000" not in probe_txt and "216600000" not in probe_txt
+        assert "89760000" not in markers_csv and "216600000" not in markers_csv
+        assert "DIM_WHEEL" in markers_csv and "IHU_TOUCH" in markers_csv
+
+        print("PASS  Unicorn ARMv7 Cortex-A15 Verified (Zero-Dongle v0.2.3)!")
+        print("--- Sample dim_probe.txt ---")
+        print("\n".join(probe_txt.strip().splitlines()[:18]))
+        print("--- Sample markers.csv ---")
+        print(markers_csv.strip())
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-
-
-def main():
-    txt_live = run_pass(deliver_uds_62=True)
-    txt_ack_only = run_pass(deliver_uds_62=False)
-    print("PASS  Unicorn ARMv7 Cortex-A15 Verified (Both Live Multi-Packet 0x62 & ACK-Only Reaper Modes)!")
-    print("--- Sample Live Multi-Packet Report ---")
-    print("\n".join(txt_live.strip().splitlines()[:26]))
-    print("...")
-    print("\n".join(txt_live.strip().splitlines()[-8:]))
-    print("--- Sample ACK-Only Summary ---")
-    print("\n".join(txt_ack_only.strip().splitlines()[-6:]))
 
 
 if __name__ == "__main__":

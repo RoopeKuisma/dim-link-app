@@ -214,7 +214,7 @@ static void describe(bool collapsed) {
     ivi.describe(sysui, &s[0], &s[1], &s[2], 0, 0, 0, 0, 0);
 }
 
-#define TILE_NAMES "TileShell\0onWill\0\0onDid\0onFrame\0onFull\0onPage\0onMedia\0onHud\0onDemo\0onMarker\0onProbe\0onVcmExp"
+#define TILE_NAMES "TileShell\0onWill\0\0onDid\0onFrame\0onFull\0onPage\0onMedia\0onHud\0onDemo\0onMarker\0onProbe\0onReset"
 #define N_TILE_STRS 13
 #define TENTRY(i, at, n) { -1, n, 0, N_TILE_STRS * 16 - (i) * 16 + (at) }
 
@@ -232,7 +232,7 @@ static const struct { QByteArrayData d[N_TILE_STRS]; char s[sizeof TILE_NAMES]; 
         TENTRY(9,  60, 6),  /* onDemo    */
         TENTRY(10, 67, 8),  /* onMarker  */
         TENTRY(11, 76, 7),  /* onProbe   */
-        TENTRY(12, 84, 8),  /* onVcmExp  */
+        TENTRY(12, 84, 7),  /* onReset   */
     },
     TILE_NAMES
 };
@@ -307,7 +307,7 @@ public:
     void onDemo()   { dim_bridge_toggle_demo(); notify_dim_refresh(); status(); }
     void onMarker() { dim_bridge_drop_marker("IHU_TOUCH"); notify_dim_refresh(); status(); }
     void onProbe()  { dim_bridge_trigger_probe(); status(); }
-    void onVcmExp() { dim_bridge_trigger_vcm_exp(); status(); }
+    void onReset()  { dim_bridge_reset_peaks(); notify_dim_refresh(); status(); }
 
     void begin() {
         if (sysui) look();
@@ -352,52 +352,63 @@ protected:
     }
 
 private:
-    enum { NPROP = 39, SETTLE = 300 };
+    enum { NPROP = 49, SETTLE = 300 };
 
     void status() {
         QObject *root = reinterpret_cast<QObject *>(view->rootObject());
         if (!root) return;
-        const struct { const char *name; long val; } row[NPROP] = {
-            { "page",          g_dl.page },
-            { "demoMode",      g_dl.demo_mode },
-            { "mediaFocus",    g_dl.media_focus },
-            { "mediaOwned",    g_dl.media_owned },
-            { "dimHudOverlay", g_dl.dim_hud_overlay },
-            { "shcoreOk",      g_dl.shcore_ok },
-            { "carstatOk",     g_dl.carstat_ok },
-            { "dimConnected",  g_dl.dim_connected },
-            { "dimHudActive",  g_dl.dim_hud_active },
-            { "probeState",    g_dl.probe_state },
-            { "probeSnapCnt",  g_dl.probe_snap_cnt },
-            { "vcmExpState",   g_dl.vcm_exp_state },
-            { "rawDoipState",  g_dl.raw_doip_state },
-            { "rawDoipRxCnt",  g_dl.raw_doip_rx_cnt },
-            { "rawDoipSa",     g_dl.raw_doip_sa },
-            { "udpRxCnt",      g_dl.udp_rx_cnt },
-            { "rpm",           g_dl.rpm },
-            { "torqueNm",      g_dl.torque_nm },
-            { "peakTorqueNm",  g_dl.peak_torque_nm },
-            { "shaftRaw",      g_dl.shaft_raw },
-            { "inDrive",       g_dl.in_drive },
-            { "speedKmh",      g_dl.speed_kmh },
-            { "headingDeg10",  g_dl.heading_deg10 },
-            { "accelMg",       g_dl.accel_mg },
-            { "rangeKm",       g_dl.range_km },
-            { "rangeUnit",     g_dl.range_unit },
-            { "fuelNowRaw",    g_dl.fuel_now_raw },
-            { "fuelAvgRaw",    g_dl.fuel_avg_raw },
-            { "speedAvgKmh",   g_dl.speed_avg_kmh },
-            { "climateRaw",    g_dl.climate_raw },
-            { "coolantC",      g_dl.coolant_c },
-            { "oilTempC",      g_dl.oil_temp_c },
-            { "boostBarX100",  g_dl.boost_bar_x100 },
-            { "hvSocX10",      g_dl.hv_soc_x10 },
-            { "gear",          g_dl.gear },
-            { "dimOdoKm",      g_dl.dim_odo_km },
-            { "batt12vMv",     g_dl.batt_12v_mv },
-            { "dimSelCnt",     g_dl.dim_sel_cnt },
-            { "markerCnt",     g_dl.marker_cnt },
+        const struct { const char *name; long val; } row[] = {
+            { "page",           g_dl.page },
+            { "demoMode",       g_dl.demo_mode },
+            { "mediaFocus",     g_dl.media_focus },
+            { "mediaOwned",     g_dl.media_owned },
+            { "dimHudOverlay",  g_dl.dim_hud_overlay },
+            { "shcoreOk",       g_dl.shcore_ok },
+            { "carstatOk",      g_dl.carstat_ok },
+            { "apsOk",          g_dl.aps_ok },
+            { "dimConnected",   g_dl.dim_connected },
+            { "dimHudActive",   g_dl.dim_hud_active },
+            { "probeState",     g_dl.probe_state },
+            { "probeSnapCnt",   g_dl.probe_snap_cnt },
+            { "rpm",            g_dl.rpm },
+            { "torqueNm",       g_dl.torque_nm },
+            { "peakTorqueNm",   g_dl.peak_torque_nm },
+            { "powerHp",        g_dl.power_hp },
+            { "powerKwX10",     g_dl.power_kw_x10 },
+            { "peakPowerHp",    g_dl.peak_power_hp },
+            { "peakPowerKwX10", g_dl.peak_power_kw_x10 },
+            { "shaftRaw",       g_dl.shaft_raw },
+            { "inDrive",        g_dl.in_drive },
+            { "t8Mode",         g_dl.t8_mode },
+            { "speedKmh",       g_dl.speed_kmh },
+            { "topSpeedKmh",    g_dl.top_speed_kmh },
+            { "headingDeg10",   g_dl.heading_deg10 },
+            { "accelMg",        g_dl.accel_mg },
+            { "latGMg",         g_dl.lat_g_mg },
+            { "peakGMg",        g_dl.peak_g_mg },
+            { "z100State",      g_dl.z100_state },
+            { "z100Ms",         g_dl.z100_ms },
+            { "bestZ100Ms",     g_dl.best_z100_ms },
+            { "tripDistM",      g_dl.trip_dist_m },
+            { "gpsFixes",       g_dl.gps_fixes },
+            { "rangeKm",        g_dl.range_km },
+            { "rangeUnit",      g_dl.range_unit },
+            { "fuelNowRaw",     g_dl.fuel_now_raw },
+            { "fuelAvgRaw",     g_dl.fuel_avg_raw },
+            { "speedAvgKmh",    g_dl.speed_avg_kmh },
+            { "tankLiters",     g_dl.tank_liters },
+            { "polestarLv",     g_dl.polestar_lv },
+            { "powerMode",      g_dl.power_mode },
+            { "climateRaw",     g_dl.climate_raw },
+            { "driverTempRaw",  g_dl.driver_temp_raw },
+            { "openDoorsCnt",   g_dl.open_doors_cnt },
+            { "apsTyreKpa",     g_dl.aps_tyre_kpa },
+            { "dayNight",       g_dl.day_night },
+            { "illumLevel",     g_dl.illum_level },
+            { "dimSelCnt",      g_dl.dim_sel_cnt },
+            { "markerCnt",      g_dl.marker_cnt },
         };
+        static_assert(sizeof(row) / sizeof(row[0]) == NPROP, "NPROP mismatch");
         for (int i = 0; i < NPROP; i++) {
             if (row[i].val != prev[i]) {
                 prev[i] = row[i].val;
@@ -475,7 +486,7 @@ static void tile_metacall(QObject *o, QMetaObject::Call c, int id, void **a) {
         case 7: t->onDemo();   break;
         case 8:  t->onMarker(); break;
         case 9:  t->onProbe();  break;
-        case 10: t->onVcmExp(); break;
+        case 10: t->onReset();  break;
     }
 }
 
@@ -521,7 +532,7 @@ extern "C" int ihu_main(void) {
     wsprintfW(path, L"%sdata\\view.log", g_base);
     DeleteFileW(path);
     ihu_log_to_file(path);
-    ihu_log(L"[host] DIM Link v0.2.2 starting in %s, cmdline=%s", g_dir, ihu_cmdline ? ihu_cmdline : L"");
+    ihu_log(L"[host] DIM Link v0.2.3 starting in %s, cmdline=%s", g_dir, ihu_cmdline ? ihu_cmdline : L"");
 
     read_arguments();
     dim_bridge_init(g_base);
@@ -561,7 +572,7 @@ extern "C" int ihu_main(void) {
         link(view->rootObject(), "2wantsDemo()",       shell, "1onDemo()");
         link(view->rootObject(), "2wantsMarker()",     shell, "1onMarker()");
         link(view->rootObject(), "2wantsProbe()",      shell, "1onProbe()");
-        link(view->rootObject(), "2wantsVcmExp()",     shell, "1onVcmExp()");
+        link(view->rootObject(), "2wantsReset()",      shell, "1onReset()");
     } else {
         ihu_log(L"[host] main.qml failed to load");
     }

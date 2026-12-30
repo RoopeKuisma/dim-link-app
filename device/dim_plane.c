@@ -325,17 +325,23 @@ static unsigned char glyph_5x7(char c, int row) {
         case 'G': return ("\x0E\x11\x10\x17\x11\x11\x0F")[row];
         case 'H': return ("\x11\x11\x11\x1F\x11\x11\x11")[row];
         case 'I': return ("\x0E\x04\x04\x04\x04\x04\x0E")[row];
+        case 'J': return ("\x07\x02\x02\x02\x12\x12\x0C")[row];
         case 'K': return ("\x11\x12\x14\x18\x14\x12\x11")[row];
         case 'L': return ("\x10\x10\x10\x10\x10\x10\x1F")[row];
         case 'M': return ("\x11\x1B\x15\x15\x11\x11\x11")[row];
         case 'N': return ("\x11\x19\x15\x13\x11\x11\x11")[row];
         case 'O': return ("\x0E\x11\x11\x11\x11\x11\x0E")[row];
         case 'P': return ("\x1E\x11\x11\x1E\x10\x10\x10")[row];
+        case 'Q': return ("\x0E\x11\x11\x11\x15\x12\x0D")[row];
         case 'R': return ("\x1E\x11\x11\x1E\x14\x12\x11")[row];
         case 'S': return ("\x0F\x10\x10\x0E\x01\x01\x1E")[row];
         case 'T': return ("\x1F\x04\x04\x04\x04\x04\x04")[row];
         case 'U': return ("\x11\x11\x11\x11\x11\x11\x0E")[row];
         case 'V': return ("\x11\x11\x11\x11\x11\x0A\x04")[row];
+        case 'W': return ("\x11\x11\x11\x15\x15\x1B\x11")[row];
+        case 'X': return ("\x11\x11\x0A\x04\x0A\x11\x11")[row];
+        case 'Y': return ("\x11\x11\x0A\x04\x04\x04\x04")[row];
+        case 'Z': return ("\x1F\x01\x02\x04\x08\x10\x1F")[row];
         case '+': return ("\x00\x04\x04\x1F\x04\x04\x00")[row];
         case '-': return ("\x00\x00\x00\x1F\x00\x00\x00")[row];
         case '.': return ("\x00\x00\x00\x00\x00\x0C\x0C")[row];
@@ -358,6 +364,12 @@ static void draw_str(unsigned *fb, int x, int y, int sc, const char *s, unsigned
     }
 }
 
+static int s_puts(char *b, int o, const char *s) {
+    while (*s) b[o++] = *s++;
+    b[o] = 0;
+    return o;
+}
+
 static int fmt_i(char *b, int v) {
     char tmp[16]; int n = 0, o = 0;
     if (v < 0) { b[o++] = '-'; v = -v; }
@@ -368,17 +380,43 @@ static int fmt_i(char *b, int v) {
     return o;
 }
 
+static int s_puti(char *b, int o, int v) {
+    return o + fmt_i(b + o, v);
+}
+
+static int s_put_2dec(char *b, int o, int whole, int hund) {
+    if (hund < 0) hund = -hund;
+    o = s_puti(b, o, whole);
+    b[o++] = '.';
+    b[o++] = (char)('0' + ((hund / 10) % 10));
+    b[o++] = (char)('0' + (hund % 10));
+    b[o] = 0;
+    return o;
+}
+
+static void fmt_signed_g(char *b, int mg) {
+    int o = 0;
+    if (mg >= 0) b[o++] = '+';
+    else { b[o++] = '-'; mg = -mg; }
+    o = s_put_2dec(b, o, mg / 1000, (mg % 1000) / 10);
+    s_puts(b, o, " G");
+}
+
 static void draw_bar_row(unsigned *fb, int y, const char *lbl, const char *val_str,
                          int pct, unsigned bar_col) {
+    int vlen = 0;
+    while (val_str[vlen]) vlen++;
+    int vx = 506 - vlen * 12;
+    if (vx < 314) vx = 314;
     draw_str(fb, 134, y, 2, lbl, 0xFF9AA8BAu);
-    draw_str(fb, 376, y, 2, val_str, 0xFFFFFFFFu);
+    draw_str(fb, vx, y, 2, val_str, 0xFFFFFFFFu);
     fill_rect(fb, 134, y + 20, 372, 13, 0xFF141E2Bu);
     if (pct < 2) pct = 2;
     if (pct > 100) pct = 100;
     fill_rect(fb, 134, y + 20, (372 * pct) / 100, 13, bar_col);
 }
 
-/* Fitted to car-verified 12.3" DIM center corridor (x=124..516, y=78..406) */
+/* Fitted to car-verified 12.3" DIM center corridor (x=124..516, y=78..404) */
 static void render_multi_gauge_ram(unsigned *fb) {
     fill_rect(fb, 88, (int)TOP_LINE, 464, (int)VIS_LINES, 0xFF05080Du);
     fill_rect(fb, 124, 78, 392, 326, 0xFF0C131Du);
@@ -387,106 +425,245 @@ static void render_multi_gauge_ram(unsigned *fb) {
 
     draw_str(fb, 134, 88, 2, g_dl.demo_mode ? "DIM LINK DEMO" : "DIM LINK LIVE", 0xFFF5B324u);
 
-    char gbuf[8] = "PN";
-    int gear = (int)g_dl.gear;
-    if (gear >= 1 && gear <= 8) { gbuf[0] = 'G'; gbuf[1] = (char)('0' + gear); gbuf[2] = 0; }
-    else if (g_dl.in_drive == 1) { gbuf[0] = 'D'; gbuf[1] = 0; }
-    fill_rect(fb, 460, 84, 46, 26, 0xFF1A293Bu);
-    draw_str(fb, 470, 90, 2, gbuf, 0xFF34D0EBu);
+    /* Top-right T8 Twin-Engine real-time propulsion badge */
+    const char *mbadge = "PARK";
+    unsigned mcol = 0xFF9AA8BAu;
+    switch (g_dl.t8_mode) {
+        case DL_T8_PURE_EV:   mbadge = "EV";    mcol = 0xFF4ADE80u; break;
+        case DL_T8_EV_READY:  mbadge = "EVRDY"; mcol = 0xFF34D0EBu; break;
+        case DL_T8_REGEN:     mbadge = "REGEN"; mcol = 0xFF38BDF8u; break;
+        case DL_T8_TWIN_ICE:  mbadge = "TWIN";  mcol = 0xFFF5B324u; break;
+        case DL_T8_IDLE_WARM: mbadge = "IDLE";  mcol = 0xFFF5B324u; break;
+        default:              mbadge = "PARK";  mcol = 0xFF9AA8BAu; break;
+    }
+    int mlen = 0;
+    while (mbadge[mlen]) mlen++;
+    fill_rect(fb, 432, 84, 74, 26, 0xFF1A293Bu);
+    draw_str(fb, 469 - (mlen * 6), 90, 2, mbadge, mcol);
 
-    char b[28];
+    char b[40];
     int o = 0;
+    long pg = g_dl.page;
 
-    /* Row 1: Live Engine RPM (SHCORE 66 Hz) */
-    int rpm = g_dl.rpm > DL_UNSET ? (int)g_dl.rpm : 0;
-    o = fmt_i(b, rpm); b[o++]=' '; b[o++]='R'; b[o++]='P'; b[o++]='M'; b[o]=0;
-    draw_bar_row(fb, 120, "ENGINE SPEED", g_dl.rpm > DL_UNSET ? b : "-- RPM",
-                 (rpm * 100) / 6500, rpm > 5500 ? 0xFFFF3D14u : 0xFFF5B324u);
+    if (pg == DL_PAGE_POWERTRAIN) {
+        /* Row 1: Mechanical Crankshaft Power (HP & kW) */
+        if (g_dl.power_hp > DL_UNSET && g_dl.power_kw_x10 > DL_UNSET) {
+            int hp = (int)g_dl.power_hp;
+            int kw = ((int)g_dl.power_kw_x10 + 5) / 10;
+            o = s_puti(b, 0, hp);
+            o = s_puts(b, o, " HP / ");
+            o = s_puti(b, o, kw);
+            s_puts(b, o, " KW");
+            draw_bar_row(fb, 120, "ENGINE POWER", b, (hp * 100) / 320,
+                         hp > 260 ? 0xFFFF3D14u : 0xFFF5B324u);
+        } else {
+            draw_bar_row(fb, 120, "ENGINE POWER", "-- HP", 4, 0xFF2A394Du);
+        }
 
-    /* Row 2: Crank Torque Nm (SHCORE 66 Hz) */
-    int trq = g_dl.torque_nm > DL_UNSET ? (int)g_dl.torque_nm : 0;
-    o = fmt_i(b, trq); b[o++]=' '; b[o++]='N'; b[o++]='M'; b[o]=0;
-    draw_bar_row(fb, 170, "CRANK TORQUE", g_dl.torque_nm > DL_UNSET ? b : "-- NM",
-                 ((trq + 60) * 100) / 460, 0xFF34D0EBu);
+        /* Row 2: Crank Torque Nm */
+        if (g_dl.torque_nm > DL_UNSET) {
+            int trq = (int)g_dl.torque_nm;
+            o = s_puti(b, 0, trq);
+            s_puts(b, o, " NM");
+            draw_bar_row(fb, 170, "CRANK TORQUE", b, ((trq + 60) * 100) / 460, 0xFF34D0EBu);
+        } else {
+            draw_bar_row(fb, 170, "CRANK TORQUE", "-- NM", 4, 0xFF2A394Du);
+        }
 
-    /* Row 3: Live Boost (on Powertrain/DoIP page when available) OR Car Speed km/h */
-    if (g_dl.boost_bar_x100 > DL_UNSET &&
-        (g_dl.page == DL_PAGE_POWERTRAIN || g_dl.page == DL_PAGE_EXT_BRIDGE)) {
-        int bbar = (int)g_dl.boost_bar_x100;
-        o = 0;
-        if (bbar >= 0) b[o++] = '+'; else { b[o++] = '-'; bbar = -bbar; }
-        o += fmt_i(b + o, bbar / 100);
-        b[o++] = '.';
-        b[o++] = (char)('0' + ((bbar / 10) % 10));
-        b[o++] = (char)('0' + (bbar % 10));
-        b[o++] = ' '; b[o++] = 'B'; b[o++] = 'A'; b[o++] = 'R'; b[o] = 0;
-        draw_bar_row(fb, 220, "TURBO BOOST", b,
-                     ((int)g_dl.boost_bar_x100 + 80) * 100 / 240, 0xFF38BDF8u);
-    } else if (g_dl.hv_soc_x10 > DL_UNSET && g_dl.page == DL_PAGE_CABIN_TYRE) {
-        int soc = (int)g_dl.hv_soc_x10;
-        o = fmt_i(b, soc / 10); b[o++] = '.'; b[o++] = (char)('0' + (soc % 10));
-        b[o++] = ' '; b[o++] = '%'; b[o] = 0;
-        draw_bar_row(fb, 220, "HV BATTERY", b, soc / 10, 0xFF4ADE80u);
-    } else if (g_dl.speed_kmh > DL_UNSET) {
-        int spd = (int)g_dl.speed_kmh;
-        o = fmt_i(b, spd); b[o++]=' '; b[o++]='K'; b[o++]='M'; b[o++]='/'; b[o++]='H'; b[o]=0;
-        draw_bar_row(fb, 220, "CAR SPEED", b, (spd * 100) / 180, 0xFF38BDF8u);
+        /* Row 3: Engine Speed RPM */
+        if (g_dl.rpm > DL_UNSET) {
+            int rpm = (int)g_dl.rpm;
+            o = s_puti(b, 0, rpm);
+            s_puts(b, o, " RPM");
+            draw_bar_row(fb, 220, "ENGINE SPEED", b, (rpm * 100) / 6500,
+                         rpm > 5400 ? 0xFFFF3D14u : 0xFF38BDF8u);
+        } else {
+            draw_bar_row(fb, 220, "ENGINE SPEED", "-- RPM", 4, 0xFF2A394Du);
+        }
+
+        /* Row 4: Vehicle Speed km/h */
+        if (g_dl.speed_kmh > DL_UNSET) {
+            int spd = (int)g_dl.speed_kmh;
+            o = s_puti(b, 0, spd);
+            s_puts(b, o, " KM/H");
+            draw_bar_row(fb, 270, "CAR SPEED", b, (spd * 100) / 180, 0xFF4ADE80u);
+        } else {
+            draw_bar_row(fb, 270, "CAR SPEED", "-- KM/H", 4, 0xFF2A394Du);
+        }
+
+        /* Row 5: Propulsion Shaft Speed */
+        if (g_dl.shaft_raw > DL_UNSET) {
+            int sh = (int)g_dl.shaft_raw;
+            if (sh < 0) sh = -sh;
+            fmt_i(b, sh);
+            draw_bar_row(fb, 320, "SHAFT SPEED", b, (sh * 100) / 4500, 0xFFA78BFAu);
+        } else {
+            draw_bar_row(fb, 320, "SHAFT SPEED", "--", 4, 0xFF2A394Du);
+        }
+
+        o = s_puts(b, 0, "PK: ");
+        o = s_puti(b, o, (int)g_dl.peak_power_hp);
+        o = s_puts(b, o, "HP ");
+        o = s_puti(b, o, (int)g_dl.peak_torque_nm);
+        s_puts(b, o, "NM  P1/4");
+        draw_str(fb, 134, 374, 2, b, 0xFF8FA0B5u);
+
+    } else if (pg == DL_PAGE_PERFORMANCE) {
+        /* Row 1: Car Speed */
+        if (g_dl.speed_kmh > DL_UNSET) {
+            int spd = (int)g_dl.speed_kmh;
+            o = s_puti(b, 0, spd);
+            s_puts(b, o, " KM/H");
+            draw_bar_row(fb, 120, "CAR SPEED", b, (spd * 100) / 180, 0xFF38BDF8u);
+        } else {
+            draw_bar_row(fb, 120, "CAR SPEED", "-- KM/H", 4, 0xFF2A394Du);
+        }
+
+        /* Row 2: Auto-Armed 0-100 km/h Stopwatch */
+        if (g_dl.z100_state == DL_Z100_TIMING || g_dl.z100_ms > 0) {
+            int ms = (int)g_dl.z100_ms;
+            o = s_put_2dec(b, 0, ms / 1000, (ms % 1000) / 10);
+            s_puts(b, o, " S");
+            draw_bar_row(fb, 170, "0-100 TIMER", b,
+                         g_dl.z100_state == DL_Z100_DONE ? 100 : ((ms * 100) / 8000),
+                         g_dl.z100_state == DL_Z100_DONE ? 0xFF4ADE80u : 0xFFF5B324u);
+        } else if (g_dl.z100_state == DL_Z100_ARMED) {
+            draw_bar_row(fb, 170, "0-100 TIMER", "ARMED", 100, 0xFF4ADE80u);
+        } else {
+            draw_bar_row(fb, 170, "0-100 TIMER", "STOP TO ARM", 8, 0xFF2A394Du);
+        }
+
+        /* Row 3: Longitudinal Accel / Braking G */
+        fmt_signed_g(b, (int)g_dl.accel_mg);
+        draw_bar_row(fb, 220, "ACCEL / BRK", b, 50 + ((int)g_dl.accel_mg / 16),
+                     g_dl.accel_mg >= 0 ? 0xFF4ADE80u : 0xFFFF3D14u);
+
+        /* Row 4: Centripetal Cornering G */
+        fmt_signed_g(b, (int)g_dl.lat_g_mg);
+        draw_bar_row(fb, 270, "CORNERING G", b, 50 + ((int)g_dl.lat_g_mg / 16), 0xFF34D0EBu);
+
+        /* Row 5: Precision GNSS Trip Distance */
+        int tm = (int)g_dl.trip_dist_m;
+        o = s_put_2dec(b, 0, tm / 1000, (tm % 1000) / 10);
+        s_puts(b, o, " KM");
+        draw_bar_row(fb, 320, "GNSS TRIP", b, ((tm % 50000) * 100) / 50000, 0xFFA78BFAu);
+
+        o = s_puts(b, 0, "TOP: ");
+        o = s_puti(b, o, (int)g_dl.top_speed_kmh);
+        o = s_puts(b, o, "KMH  PK: ");
+        o = s_put_2dec(b, o, (int)(g_dl.peak_g_mg / 1000), (int)((g_dl.peak_g_mg % 1000) / 10));
+        s_puts(b, o, "G  P2/4");
+        draw_str(fb, 134, 374, 2, b, 0xFF8FA0B5u);
+
+    } else if (pg == DL_PAGE_HYBRID_TRIP) {
+        /* Row 1: T8 Twin-Engine Propulsion State */
+        const char *mname = "PARK / STANDBY";
+        unsigned pcol = 0xFF9AA8BAu;
+        int mpct = 15;
+        switch (g_dl.t8_mode) {
+            case DL_T8_PURE_EV:   mname = "PURE EV";  pcol = 0xFF4ADE80u; mpct = 100; break;
+            case DL_T8_EV_READY:  mname = "EV READY"; pcol = 0xFF34D0EBu; mpct = 60;  break;
+            case DL_T8_REGEN:     mname = "REGEN";    pcol = 0xFF38BDF8u; mpct = 100; break;
+            case DL_T8_TWIN_ICE:  mname = "TWIN AWD"; pcol = 0xFFF5B324u; mpct = 100; break;
+            case DL_T8_IDLE_WARM: mname = "ICE IDLE"; pcol = 0xFFF5B324u; mpct = 40;  break;
+            default: break;
+        }
+        draw_bar_row(fb, 120, "T8 PROPULSION", mname, mpct, pcol);
+
+        /* Row 2: Range DTE */
+        if (g_dl.range_km > DL_UNSET) {
+            int rng = (int)g_dl.range_km;
+            o = s_puti(b, 0, rng);
+            s_puts(b, o, g_dl.range_unit ? " MI" : " KM");
+            draw_bar_row(fb, 170, "RANGE DTE", b, (rng * 100) / 700, 0xFF38BDF8u);
+        } else {
+            draw_bar_row(fb, 170, "RANGE DTE", "-- KM", 4, 0xFF2A394Du);
+        }
+
+        /* Row 3: Trip Average Speed */
+        if (g_dl.speed_avg_kmh > DL_UNSET) {
+            int avg = (int)g_dl.speed_avg_kmh;
+            o = s_puti(b, 0, avg);
+            s_puts(b, o, " KM/H");
+            draw_bar_row(fb, 220, "AVG SPEED", b, (avg * 100) / 130, 0xFF34D0EBu);
+        } else {
+            draw_bar_row(fb, 220, "AVG SPEED", "-- KM/H", 4, 0xFF2A394Du);
+        }
+
+        /* Row 4: Instant Fuel / Energy Consumption */
+        if (g_dl.fuel_now_raw > DL_UNSET) {
+            int fn = (int)g_dl.fuel_now_raw;
+            fmt_i(b, fn);
+            draw_bar_row(fb, 270, "FUEL FLOW", b, (fn * 100) / 160, 0xFFF5B324u);
+        } else {
+            draw_bar_row(fb, 270, "FUEL FLOW", "--", 4, 0xFF2A394Du);
+        }
+
+        /* Row 5: APS Fuel Tank Capacity */
+        if (g_dl.tank_liters > DL_UNSET) {
+            int tk = (int)g_dl.tank_liters;
+            o = s_puti(b, 0, tk);
+            s_puts(b, o, " L");
+            draw_bar_row(fb, 320, "FUEL TANK", b, (tk * 100) / 80, 0xFFA78BFAu);
+        } else {
+            int tm = (int)g_dl.trip_dist_m;
+            o = s_put_2dec(b, 0, tm / 1000, (tm % 1000) / 10);
+            s_puts(b, o, " KM");
+            draw_bar_row(fb, 320, "GNSS TRIP", b, ((tm % 50000) * 100) / 50000, 0xFFA78BFAu);
+        }
+
+        o = s_puts(b, 0, "TRIP: ");
+        o = s_put_2dec(b, o, (int)(g_dl.trip_dist_m / 1000), (int)((g_dl.trip_dist_m % 1000) / 10));
+        s_puts(b, o, "KM  P3/4");
+        draw_str(fb, 134, 374, 2, b, 0xFF8FA0B5u);
+
     } else {
-        draw_bar_row(fb, 220, "CAR SPEED", "-- KM/H", 4, 0xFF2A394Du);
-    }
+        /* Page 3: Cabin, Doors, Tyres, Illumination & Compass */
+        if (g_dl.open_doors_cnt == 0) {
+            draw_bar_row(fb, 120, "DOORS / ROOF", "ALL SHUT", 100, 0xFF4ADE80u);
+        } else {
+            o = s_puti(b, 0, (int)g_dl.open_doors_cnt);
+            s_puts(b, o, " OPEN");
+            draw_bar_row(fb, 120, "DOORS / ROOF", b, 25, 0xFFFF3D14u);
+        }
 
-    /* Row 4: Live Coolant / Oil Temps (when DoIP/Bridge active) OR Range DTE */
-    if ((g_dl.coolant_c > DL_UNSET || g_dl.oil_temp_c > DL_UNSET) &&
-        (g_dl.page == DL_PAGE_POWERTRAIN || g_dl.page == DL_PAGE_EXT_BRIDGE)) {
-        o = 0;
-        if (g_dl.coolant_c > DL_UNSET) {
-            o += fmt_i(b + o, (int)g_dl.coolant_c); b[o++] = 'C';
-        } else { b[o++] = '-'; b[o++] = '-'; }
-        b[o++] = '/';
-        if (g_dl.oil_temp_c > DL_UNSET) {
-            o += fmt_i(b + o, (int)g_dl.oil_temp_c); b[o++] = 'C';
-        } else { b[o++] = '-'; b[o++] = '-'; }
-        b[o] = 0;
-        int ref_t = g_dl.oil_temp_c > DL_UNSET ? (int)g_dl.oil_temp_c : (int)g_dl.coolant_c;
-        draw_bar_row(fb, 270, "CLT / OIL", b, (ref_t * 100) / 130, 0xFF4ADE80u);
-    } else if (g_dl.range_km > DL_UNSET) {
-        int rng = (int)g_dl.range_km;
-        o = fmt_i(b, rng); b[o++]=' ';
-        if (g_dl.range_unit) { b[o++]='M'; b[o++]='I'; } else { b[o++]='K'; b[o++]='M'; }
-        b[o]=0;
-        draw_bar_row(fb, 270, "RANGE DTE", b, (rng * 100) / 700, 0xFF4ADE80u);
-    } else {
-        draw_bar_row(fb, 270, "RANGE DTE", "-- KM", 4, 0xFF2A394Du);
-    }
+        if (g_dl.aps_tyre_kpa > DL_UNSET) {
+            int kp = (int)g_dl.aps_tyre_kpa;
+            o = s_puti(b, 0, kp);
+            s_puts(b, o, " KPA");
+            draw_bar_row(fb, 170, "TYRE STATUS", b, (kp * 100) / 300, 0xFF34D0EBu);
+        } else {
+            draw_bar_row(fb, 170, "TYRE STATUS", "ITPMS OK", 100, 0xFF34D0EBu);
+        }
 
-    /* Row 5: HV Battery SoC (on DoIP page), DIM Odometer (on Range page), OR Shaft Speed */
-    if (g_dl.hv_soc_x10 > DL_UNSET && g_dl.page == DL_PAGE_EXT_BRIDGE) {
-        int soc = (int)g_dl.hv_soc_x10;
-        o = fmt_i(b, soc / 10); b[o++] = '.'; b[o++] = (char)('0' + (soc % 10));
-        b[o++] = ' '; b[o++] = '%'; b[o] = 0;
-        draw_bar_row(fb, 320, "HV BATTERY", b, soc / 10, 0xFFA78BFAu);
-    } else if (g_dl.dim_odo_km > DL_UNSET && g_dl.page == DL_PAGE_RANGE_TRIP) {
-        o = fmt_i(b, (int)g_dl.dim_odo_km); b[o++]=' '; b[o++]='K'; b[o++]='M'; b[o]=0;
-        draw_bar_row(fb, 320, "DIM ODO", b, 100, 0xFFA78BFAu);
-    } else {
-        int sh = g_dl.shaft_raw > DL_UNSET ? (int)g_dl.shaft_raw : 0;
-        if (sh < 0) sh = -sh;
-        o = fmt_i(b, sh); b[o]=0;
-        draw_bar_row(fb, 320, "SHAFT SPD", g_dl.shaft_raw > DL_UNSET ? b : "--",
-                     (sh * 100) / 4500, 0xFFA78BFAu);
-    }
+        if (g_dl.climate_raw > DL_UNSET) {
+            int cr = (int)g_dl.climate_raw;
+            o = s_puti(b, 0, cr / 10);
+            b[o++] = '.';
+            b[o++] = (char)('0' + (cr % 10));
+            s_puts(b, o, " C");
+            draw_bar_row(fb, 220, "CABIN SENSOR", b, (cr * 100) / 350, 0xFFF5B324u);
+        } else {
+            draw_bar_row(fb, 220, "CABIN SENSOR", "-- C", 4, 0xFF2A394Du);
+        }
 
-    /* Footer */
-    o = 0; b[o++]='P'; b[o++]='E'; b[o++]='A'; b[o++]='K'; b[o++]=':'; b[o++]=' ';
-    o += fmt_i(b + o, (int)g_dl.peak_torque_nm); b[o++]=' '; b[o++]='N'; b[o++]='M';
-    if (g_dl.dim_odo_km > DL_UNSET) {
-        b[o++]=' '; b[o++]='O'; b[o++]='D'; b[o++]='O'; b[o++]=':';
-        o += fmt_i(b + o, (int)g_dl.dim_odo_km);
-    } else {
-        b[o++]=' '; b[o++]=' '; b[o++]='P'; b[o++]=(char)('1' + g_dl.page); b[o++]='/'; b[o++]='4';
+        int il = (int)g_dl.illum_level;
+        o = s_puti(b, 0, il);
+        s_puts(b, o, " / 15");
+        draw_bar_row(fb, 270, "ILLUMINATION", b, (il * 100) / 15, 0xFF38BDF8u);
+
+        if (g_dl.heading_deg10 > DL_UNSET) {
+            int dg = (int)(g_dl.heading_deg10 / 10);
+            o = s_puti(b, 0, dg);
+            s_puts(b, o, " DEG");
+            draw_bar_row(fb, 320, "COMPASS HDG", b, (dg * 100) / 360, 0xFFA78BFAu);
+        } else {
+            draw_bar_row(fb, 320, "COMPASS HDG", "-- DEG", 4, 0xFF2A394Du);
+        }
+
+        s_puts(b, 0, g_dl.day_night ? "MODE: DAY  P4/4" : "MODE: NIGHT  P4/4");
+        draw_str(fb, 134, 374, 2, b, 0xFF8FA0B5u);
     }
-    b[o]=0;
-    draw_str(fb, 134, 374, 2, b, 0xFF8FA0B5u);
 }
 
 static void flush_ram_to_vram(int idx) {
