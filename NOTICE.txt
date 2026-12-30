@@ -1,0 +1,47 @@
+DIM Link (0x000000D6) — Bidirectional 12.3" DIM <-> IHU 3.2 Telemetry & Cluster Bridge
+Copyright (c) 2026 Roope Kuisma
+
+Distributed under the GNU General Public License v3.0 or later (see LICENSE).
+Provided AS IS, with NO WARRANTY. Experimental LLM-built (AI-assisted) software;
+use entirely at your own risk. Not affiliated with or endorsed by Volvo Cars.
+
+Third-party code & adaptations included in binary and/or source distributions:
+- DTD1: 640x480 driver-display plane management, crash recovery (`plane.own`), and
+  `QVICIFResourceStat` Entertainment audio-focus vtable adapted from SensusCarPlay
+  by klusekP (https://github.com/klusekP/SensusCarPlay-Source, GPL-3.0-or-later),
+  after SensusAndroidAutoPlus by aaayd (GPL-3.0).
+- Qt 5.1 tile host (`host/host.cpp`, `host/qt51.h`, `host/qt.imports`) and ARMv7
+  division/stack runtime (`host/rt64.c`) derived from sensus-apps / sensus-slint
+  by AYastrebov / aaayd (MIT License) via ihu-emmc-dump by elliotnash (MIT License).
+- WinCE 7 ARMv7 freestanding startup & runtime (`crt0.c`, `ihulib.c`, `entry.s`)
+  from the OpenIHU SDK by X119 and OpenIHU contributors (https://github.com/x119/OpenIHU,
+  MIT License), building on sensus-sdk by Saki / sls13n.
+- SHCORE (`0xE80AF000`) 66 Hz telemetry & FNV-1a verification and `QtVictoriaIF`
+  (`QVICIFCarStat` / `QVICIFCarSignal`) struct layouts informed by Dash / Ask the Car /
+  Apex by Enzo and contributors (https://github.com/Enzo-Amorim/sensus-apps, MIT License).
+
+MIT License Notice (for MIT-licensed components above):
+
+Copyright (c) 2026 X119 and OpenIHU contributors
+Copyright (c) 2026 AYastrebov (aaayd) and SPAppstore / sensus-apps contributors
+Copyright (c) 2026 ihu-dump (elliotnash)
+Copyright (c) 2026 Enzo and contributors
+Copyright (c) 2026 madboydwg
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

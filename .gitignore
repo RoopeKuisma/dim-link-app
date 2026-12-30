@@ -1,0 +1,12 @@
+# Build intermediates (cleaned by `make clean`)
+build/
+
+# Vehicle telemetry & store logs (local only; never publish)
+car_logs/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
